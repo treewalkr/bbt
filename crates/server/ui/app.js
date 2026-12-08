@@ -126,8 +126,11 @@ const siteUrl = it => S.summary?.details_url?.replace("{id}", it.id).replace("{h
 const clean = t => t.replace(/\s*@[A-Za-z]+\s*$/, ""); // drop the site tag at the end
 const code = it => (it.title.match(/^[A-Z0-9]{2,}-\d+/) || [clean(it.title).split(/\s+/).slice(0, 3).join(" ")])[0];
 const grad = it => `linear-gradient(160deg,hsl(${hue(it.category)} 45% 38%),hsl(${(hue(it.category) + 40) % 360} 35% 18%))`;
+// No poster from the tracker: the first image on its details page stands in.
+const posterUrl = it => it.poster_url || detailsCache.get(it.id)?.images?.[0];
 function poster(it) {
-  const img = it.poster_url ? `<img src="${esc(pic(it.poster_url))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : "";
+  const url = posterUrl(it);
+  const img = url ? `<img src="${esc(pic(url))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : "";
   return `<div class="poster" style="--g:${grad(it)}"><span>${esc(code(it))}</span>${img}</div>`;
 }
 
@@ -503,6 +506,9 @@ async function refreshCounts(id) {
   detailsChanged(id);
 }
 function detailsChanged(id) {
+  // A torrent without a tracker poster gets its first image as one once its details are in.
+  const it = S.items.find(i => i.id === id);
+  if (it && !it.poster_url && posterUrl(it)) main.querySelectorAll(`[data-id="${id}"] > .poster:not(:has(img))`).forEach(p => p.outerHTML = poster(it));
   if (S.drawer === id) renderDrawer();
   if (SW.open && SW.cur === id) renderSwMedia();
   else if (SW.open) swPrefetch();
@@ -837,7 +843,7 @@ function swPile() {
   return SW.order.map(id => byId.get(id)).filter(it => it && !it.mark && !SW.pending.has(it.id));
 }
 const swCurrent = () => swPile()[0];
-const swSlides = it => [...new Set([it.poster_url, ...(detailsCache.get(it.id)?.images ?? [])].filter(Boolean))];
+const swSlides = it => [...new Set([posterUrl(it), ...(detailsCache.get(it.id)?.images ?? [])].filter(Boolean))];
 const swBlurred = () => document.body.classList.contains("blur") && !SW.revealed;
 function swInfo(it) {
   return `<h2 class="title" title="${esc(it.title)}">${esc(clean(it.title))}</h2><div class="tags">${tags(it)}</div>
