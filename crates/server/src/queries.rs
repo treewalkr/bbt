@@ -113,6 +113,7 @@ pub struct TorrentRow {
     pub hash_id: u64,
     pub category: u16,
     pub title: String,
+    /// The tracker's poster, or else the first image from the saved details page.
     pub poster_url: Option<String>,
     pub preview_url: Option<String>,
     pub uploaded_at: i64,
@@ -170,13 +171,15 @@ pub const MAX_LIMIT: u32 = 5000;
 impl Store {
     pub fn list_torrents(&self, f: &Filter) -> Result<Vec<TorrentRow>> {
         let mut sql = String::from(
-            "SELECT t.id, t.category, t.title, t.poster_url, t.preview_url, t.uploaded_at,
+            "SELECT t.id, t.category, t.title,
+                    COALESCE(t.poster_url, json_extract(d.images, '$[0]')), t.preview_url, t.uploaded_at,
                     t.size_bytes, t.files, t.snatched, t.seeders, t.leechers, t.free,
                     t.multiplier, t.uploader, t.sticky, t.stats_at, m.state, t.hash_id, r.stars,
                     t.release
              FROM torrents t LEFT JOIN marks m ON m.torrent_id = t.id
                              LEFT JOIN ratings r ON r.torrent_id = t.id
-                             LEFT JOIN top_seeded p ON p.torrent_id = t.id WHERE 1=1",
+                             LEFT JOIN top_seeded p ON p.torrent_id = t.id
+                             LEFT JOIN details d ON d.torrent_id = t.id WHERE 1=1",
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         match f.view {
@@ -534,6 +537,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ids(&s.list_torrents(&with_sticky).unwrap()), [3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn poster_falls_back_to_first_saved_image() {
+        let s = store();
+        s.save_images(2, &["https://a/cover.jpg".into(), "https://a/2.jpg".into()], 9)
+            .unwrap();
+        s.save_images(3, &[], 9).unwrap();
+        let rows = s.list_torrents(&Filter::default()).unwrap();
+        let poster = |id| rows.iter().find(|r| r.id == id).unwrap().poster_url.clone();
+        assert_eq!(poster(2).as_deref(), Some("https://a/cover.jpg"));
+        assert_eq!(poster(3), None); // details saved, but no images
+        assert_eq!(poster(1), None); // details never read
     }
 
     #[test]
