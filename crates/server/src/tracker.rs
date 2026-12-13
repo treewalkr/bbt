@@ -1,6 +1,6 @@
 //! Minimal tracker HTTP client: login, cookies, polite pacing, Thai decoding.
 
-use bbt_domain::{is_login_page, parse_download_gate};
+use bbt_domain::{DownloadGate, is_login_page, parse_download_gate};
 use rand::RngExt;
 use reqwest::header::{COOKIE, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
 use reqwest::{Response, StatusCode, redirect};
@@ -21,7 +21,12 @@ pub enum Error {
     #[error("login failed: {0}")]
     LoginFailed(String),
     #[error("unexpected response from {path}: {detail}")]
-    Unexpected { path: String, detail: String },
+    Unexpected {
+        path: String,
+        detail: String,
+        /// The page the tracker sent, when there was one, so the cause can be looked up.
+        page: Option<String>,
+    },
     #[error(transparent)]
     Http(#[from] reqwest::Error),
 }
@@ -33,6 +38,26 @@ pub struct Download {
     pub content_disposition: Option<String>,
 }
 
+/// Countdown page returned before a file download. Wait `wait()`, then pass this
+/// back to [`Client::finish_download`].
+pub struct PendingDownload {
+    gate: DownloadGate,
+    referer: String,
+}
+
+impl PendingDownload {
+    /// How long to wait before following the gate link (one extra second for margin).
+    pub fn wait(&self) -> Duration {
+        Duration::from_secs(self.gate.wait_secs + 1)
+    }
+}
+
+/// First response from a download link: either the file itself or a countdown gate.
+pub enum DownloadStep {
+    File(Download),
+    Wait(PendingDownload),
+}
+
 enum Fetched {
     File(Download),
     Page(String),
@@ -42,6 +67,7 @@ fn unexpected_page(path: &str, html: &str) -> Error {
     Error::Unexpected {
         path: path.into(),
         detail: format!("got a page instead of a file: {}", summarize(html)),
+        page: Some(html.into()),
     }
 }
 
@@ -213,6 +239,7 @@ impl Client {
                 Error::Unexpected {
                     path: path.into(),
                     detail: format!("redirect to {to}"),
+                    page: None,
                 }
             });
         }
@@ -220,6 +247,7 @@ impl Client {
             return Err(Error::Unexpected {
                 path: path.into(),
                 detail: format!("status {status}"),
+                page: None,
             });
         }
         let html = decode(&resp.bytes().await?);
@@ -243,19 +271,42 @@ impl Client {
         }
     }
 
-    /// Download a file (a `.torrent`). Fails if tracker answers with an HTML page instead.
+    /// First step of downloading a file: returns either the file itself or a countdown
+    /// gate so callers can drop any lock on the client while waiting.
+    pub async fn start_download(&mut self, path: &str) -> Result<DownloadStep> {
+        match self.get_file(path, None).await? {
+            Fetched::File(file) => Ok(DownloadStep::File(file)),
+            Fetched::Page(html) => {
+                let gate =
+                    parse_download_gate(&html).ok_or_else(|| unexpected_page(path, &html))?;
+                Ok(DownloadStep::Wait(PendingDownload {
+                    gate,
+                    referer: path.into(),
+                }))
+            }
+        }
+    }
+
+    /// Follow a countdown gate returned by [`Client::start_download`] after its wait.
+    pub async fn finish_download(&mut self, pending: &PendingDownload) -> Result<Download> {
+        match self
+            .get_file(&pending.gate.path, Some(&pending.referer))
+            .await?
+        {
+            Fetched::File(file) => Ok(file),
+            Fetched::Page(html) => Err(unexpected_page(&pending.gate.path, &html)),
+        }
+    }
+
     /// Download a file. When the site shows its countdown page first, wait it out and
     /// follow the button, as a browser would.
     pub async fn fetch_file(&mut self, path: &str) -> Result<Download> {
-        let html = match self.get_file(path, None).await? {
-            Fetched::File(file) => return Ok(file),
-            Fetched::Page(html) => html,
-        };
-        let gate = parse_download_gate(&html).ok_or_else(|| unexpected_page(path, &html))?;
-        sleep(Duration::from_secs(gate.wait_secs + 1)).await;
-        match self.get_file(&gate.path, Some(path)).await? {
-            Fetched::File(file) => Ok(file),
-            Fetched::Page(html) => Err(unexpected_page(&gate.path, &html)),
+        match self.start_download(path).await? {
+            DownloadStep::File(file) => Ok(file),
+            DownloadStep::Wait(pending) => {
+                sleep(pending.wait()).await;
+                self.finish_download(&pending).await
+            }
         }
     }
 
@@ -279,13 +330,16 @@ impl Client {
             return Err(Error::Unexpected {
                 path: path.into(),
                 detail: format!("redirect to {}", header(LOCATION).unwrap_or_default()),
+                page: None,
             });
         }
         let bytes = resp.bytes().await?;
         if !status.is_success() {
+            let page = decode(&bytes);
             return Err(Error::Unexpected {
                 path: path.into(),
-                detail: format!("status {status}, {}", summarize(&decode(&bytes))),
+                detail: format!("status {status}, {}", summarize(&page)),
+                page: Some(page),
             });
         }
         if content_type.contains("html") {
@@ -355,6 +409,24 @@ fn summarize(html: &str) -> String {
     } else {
         format!("page title {title:?}")
     }
+}
+
+/// Text for the log: link parameters keep their names, their values (signed tokens) go.
+pub fn hide_link_values(text: &str) -> String {
+    let word = |w: &str| match w.split_once('?') {
+        Some((path, query)) => {
+            let names: Vec<String> = query
+                .split('&')
+                .map(|kv| match kv.split_once('=') {
+                    Some((name, _)) => format!("{name}=…"),
+                    None => kv.to_string(),
+                })
+                .collect();
+            format!("{path}?{}", names.join("&"))
+        }
+        None => w.to_string(),
+    };
+    text.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }
 
 fn parse_set_cookie(header: &str) -> Option<(String, String)> {
@@ -434,5 +506,17 @@ mod tests {
         assert_eq!(site.top_seeded_page(0), "browse.php?sortby=8");
         assert_eq!(site.top_seeded_page(2), "browse.php?sortby=8&page=2");
         assert_eq!(site.details_page(7, 9), "details.php?id=7&hash_id=9");
+    }
+
+    #[test]
+    fn log_text_hides_link_values() {
+        assert_eq!(
+            hide_link_values("getfile.php?id=7&token=abc&filename=A%20B"),
+            "getfile.php?id=…&token=…&filename=…"
+        );
+        assert_eq!(
+            hide_link_values("redirect to login.php?returnto=x now a=b"),
+            "redirect to login.php?returnto=… now a=b"
+        );
     }
 }

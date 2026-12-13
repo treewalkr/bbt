@@ -9,6 +9,7 @@
 # Local data
 *.db
 *.db-*
+last-unexpected-page.html
 *.torrent
 *.bundle
 

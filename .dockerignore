@@ -6,5 +6,6 @@ data
 .env.*
 *.db
 *.db-*
+last-unexpected-page.html
 *.torrent
 *.bundle

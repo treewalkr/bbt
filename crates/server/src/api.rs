@@ -952,14 +952,13 @@ async fn download(
         .torrent_ref(id)?
         .map(|(_, t)| t)
         .unwrap_or_default();
-    let file = s
-        .client
-        .lock()
-        .await
-        .as_mut()
-        .expect("client created by read_details_page")
-        .fetch_file(&path)
-        .await?;
+    let file = match fetch_torrent_file(&s, &path).await {
+        Ok(file) => file,
+        Err(e) => {
+            keep_unexpected_page(&s, id, &e);
+            return Err(e.into());
+        }
+    };
     let disposition = format!(
         "attachment; filename=\"tracker-{id}.torrent\"; filename*=UTF-8''{}.torrent",
         percent_encode(&title)
@@ -975,6 +974,53 @@ async fn download(
         HeaderValue::from_str(&disposition).map_err(|e| anyhow::anyhow!(e))?,
     );
     Ok(resp)
+}
+
+async fn fetch_torrent_file(s: &AppState, path: &str) -> tracker::Result<tracker::Download> {
+    let step = {
+        let mut guard = s.client.lock().await;
+        guard
+            .as_mut()
+            .expect("client created by read_details_page")
+            .start_download(path)
+            .await?
+    };
+    match step {
+        tracker::DownloadStep::File(file) => Ok(file),
+        tracker::DownloadStep::Wait(pending) => {
+            // Release the tracker lock during the countdown so other downloads,
+            // details reads and sync pages can run while this timer ticks down.
+            tokio::time::sleep(pending.wait()).await;
+            let mut guard = s.client.lock().await;
+            guard
+                .as_mut()
+                .expect("client created by read_details_page")
+                .finish_download(&pending)
+                .await
+        }
+    }
+}
+
+/// The last page a download got instead of a file, saved next to the database.
+const UNEXPECTED_PAGE_FILE: &str = "last-unexpected-page.html";
+
+/// The UI shows one plain sentence for every odd answer, so write the real one to the
+/// log and keep the page: finding the cause then needs no further tracker request.
+fn keep_unexpected_page(s: &AppState, id: u64, e: &tracker::Error) {
+    eprintln!(
+        "download {id} failed: {}",
+        tracker::hide_link_values(&e.to_string())
+    );
+    if let tracker::Error::Unexpected {
+        page: Some(page), ..
+    } = e
+    {
+        let file = std::path::Path::new(&s.db_path).with_file_name(UNEXPECTED_PAGE_FILE);
+        match std::fs::write(&file, page) {
+            Ok(()) => eprintln!("download {id}: page saved as {}", file.display()),
+            Err(err) => eprintln!("download {id}: couldn't save the page: {err}"),
+        }
+    }
 }
 
 /// RFC 5987 encoding for `filename*`.
@@ -1372,5 +1418,192 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["running"], false);
         assert_eq!(v["max_pages"], 12);
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_overlap_countdown_gates() {
+        use axum::http::HeaderMap;
+        use std::collections::HashMap;
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let tracker_app = Router::new()
+            .route(
+                "/details.php",
+                get({
+                    let seen = seen.clone();
+                    move |Query(q): Query<HashMap<String, String>>| {
+                        let id = q["id"].clone();
+                        seen.lock().unwrap().push(format!("details:{id}"));
+                        async move {
+                            Html(format!(
+                                r#"<a href="download.php?id={id}">{id}.torrent</a>"#
+                            ))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/download.php",
+                get({
+                    let seen = seen.clone();
+                    move |Query(q): Query<HashMap<String, String>>| {
+                        let id = q["id"].clone();
+                        seen.lock().unwrap().push(format!("gate:{id}"));
+                        async move {
+                            Html(format!(
+                                r#"<html><body><a id="download-button" href="/getfile.php?id={id}">wait</a><script>var s=1;</script></body></html>"#
+                            ))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/getfile.php",
+                get({
+                    let seen = seen.clone();
+                    move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                        let id = q["id"].clone();
+                        let referer = headers
+                            .get(header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        assert!(
+                            referer.ends_with(&format!("/download.php?id={id}")),
+                            "unexpected referer: {referer}"
+                        );
+                        seen.lock().unwrap().push(format!("file:{id}"));
+                        async move {
+                            (
+                                [(header::CONTENT_TYPE, "application/x-bittorrent")],
+                                format!("torrent-{id}"),
+                            )
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, tracker_app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("t.db");
+        let base_url = format!("http://{addr}");
+        let cfg = Config {
+            db_path: db_path.to_str().unwrap().into(),
+            base_url: base_url.clone(),
+            creds: tracker::Credentials {
+                username: "u".into(),
+                password: "p".into(),
+            },
+            site: tracker::Site::default(),
+            device_id: Some("dev".into()),
+            image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
+            refresh: crate::refresh::Settings::off(),
+        };
+        let state = AppState::new(db_path.to_str().unwrap(), Some(cfg)).unwrap();
+        state
+            .store
+            .lock()
+            .await
+            .upsert_torrents(&[torrent(1, 100), torrent(2, 200)], 300)
+            .unwrap();
+        *state.client.lock().await =
+            Some(Client::new(&base_url, "did", "dev", Some("uid=1"), Duration::ZERO).unwrap());
+        let app = router(state);
+
+        let fetch = |id: u64| {
+            let app = app.clone();
+            async move {
+                let req = Request::get(format!("/api/torrents/{id}/download"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let ct = resp.headers()[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, ct, body)
+            }
+        };
+
+        let ((st1, ct1, b1), (st2, ct2, b2)) = tokio::join!(fetch(1), fetch(2));
+        server.abort();
+
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(ct1, "application/x-bittorrent");
+        assert_eq!(ct2, "application/x-bittorrent");
+        assert_eq!(&b1[..], b"torrent-1");
+        assert_eq!(&b2[..], b"torrent-2");
+
+        // Both countdown gates must be fetched before either final file request,
+        // proving the tracker lock was released during the countdown wait.
+        let log = seen.lock().unwrap();
+        let last_gate = log.iter().rposition(|e| e.starts_with("gate:")).unwrap();
+        let first_file = log.iter().position(|e| e.starts_with("file:")).unwrap();
+        assert!(
+            last_gate < first_file,
+            "expected both gates before either file fetch, got: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_download_page_is_kept_for_diagnosis() {
+        use std::time::Duration;
+
+        const PAGE: &str = "<html><head><title>Error</title></head><body>Daily limit</body></html>";
+        let tracker_app = Router::new()
+            .route(
+                "/details.php",
+                get(|| async { Html(r#"<a href="download.php?id=1&amp;token=secret">x</a>"#) }),
+            )
+            .route("/download.php", get(|| async { Html(PAGE) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, tracker_app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("t.db");
+        let cfg = Config {
+            db_path: db_path.to_str().unwrap().into(),
+            base_url: base_url.clone(),
+            creds: tracker::Credentials {
+                username: "u".into(),
+                password: "p".into(),
+            },
+            site: tracker::Site::default(),
+            device_id: Some("dev".into()),
+            image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
+            refresh: crate::refresh::Settings::off(),
+        };
+        let state = AppState::new(db_path.to_str().unwrap(), Some(cfg)).unwrap();
+        state
+            .store
+            .lock()
+            .await
+            .upsert_torrents(&[torrent(1, 100)], 300)
+            .unwrap();
+        *state.client.lock().await =
+            Some(Client::new(&base_url, "did", "dev", Some("uid=1"), Duration::ZERO).unwrap());
+
+        let req = Request::get("/api/torrents/1/download")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        server.abort();
+
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let kept = std::fs::read_to_string(dir.path().join(UNEXPECTED_PAGE_FILE)).unwrap();
+        assert_eq!(kept, PAGE);
     }
 }
