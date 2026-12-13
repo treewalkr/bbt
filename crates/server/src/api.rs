@@ -81,6 +81,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/older", post(load_older))
         .route("/api/top", post(refresh_top))
         .route("/api/refresh/resume", post(resume_refresh))
+        .route("/api/rank/models", get(rank_models))
+        .route("/api/rank/report", get(rank_report))
         .route("/api/torrents/{id}/details", get(details))
         .route("/api/torrents/{id}/download", get(download))
         .route("/api/torrents/{id}/refresh", post(refresh))
@@ -550,6 +552,37 @@ async fn refresh_top(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
             "count": count,
         }),
     }))
+}
+
+/// The ranking models, for the sort menu.
+async fn rank_models() -> Json<Value> {
+    Json(json!({
+        "models": crate::rank::MODELS
+            .iter()
+            .filter(|m| !m.baseline)
+            .map(|m| json!({ "name": m.name, "label": m.label, "about": m.about }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ReportQuery {
+    days: Option<i64>,
+}
+
+/// How each ranking model does against your marks (see `evaluate`).
+async fn rank_report(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<ReportQuery>,
+) -> ApiResult<crate::evaluate::Report> {
+    // Its own connection: the backtests read every mark and snapshot.
+    let store = Store::open(&s.db_path)?;
+    let days = q.days.map(|d| d.max(1));
+    Ok(Json(crate::evaluate::report(
+        &store,
+        chrono::Utc::now().timestamp(),
+        days,
+    )?))
 }
 
 /// Start background refreshing again after it stopped on something odd.

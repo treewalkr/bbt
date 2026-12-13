@@ -5,7 +5,7 @@ use bbt_server::store::Store;
 use bbt_server::sync::{HARD_MAX_PAGES, Outcome};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.";
+const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n  bbt-server evaluate [--days N]   (compare ranking models against your marks)\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -14,8 +14,24 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("sync") => sync_cmd(&args[1..]).await,
         Some("serve") => serve_cmd(&args[1..]).await,
+        Some("evaluate") => evaluate_cmd(&args[1..]),
         _ => bail!(USAGE),
     }
+}
+
+/// Print how each ranking model does against your marks. Reads the database only, so
+/// no tracker settings are needed.
+fn evaluate_cmd(args: &[String]) -> Result<()> {
+    let days = match args {
+        [] => None,
+        [flag, n] if flag == "--days" => Some(n.parse::<i64>().context(USAGE)?.max(1)),
+        _ => bail!(USAGE),
+    };
+    let db = std::env::var("BBT_DB").unwrap_or_else(|_| "bbt.db".into());
+    let store = Store::open(&db).with_context(|| format!("opening {db}"))?;
+    let report = bbt_server::evaluate::report(&store, chrono::Utc::now().timestamp(), days)?;
+    print!("{}", bbt_server::evaluate::render(&report));
+    Ok(())
 }
 
 async fn sync_cmd(args: &[String]) -> Result<()> {
