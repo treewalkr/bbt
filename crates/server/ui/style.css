@@ -128,7 +128,7 @@ main.has-colhead .ghead{top:27px}
 .card.focus{border-color:var(--focus);background:var(--raise)}
 .card .poster{width:100%;height:auto;aspect-ratio:5/7;border-radius:var(--r-s);font-size:13px;padding:8px}
 .card .title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:13px;margin-top:6px}
-.card .tags{margin-top:3px}
+.card .tags{margin-top:3px;flex-wrap:wrap;row-gap:0}
 .card .flag{position:absolute;top:12px;left:12px;width:10px;height:10px;border-radius:50%;background:var(--state);box-shadow:0 0 0 2px var(--ink)}
 main:not(.mixed) .card .flag{display:none}
 main.mixed .card[data-state=viewed]{opacity:.72}

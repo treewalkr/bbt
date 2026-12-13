@@ -259,10 +259,15 @@ function rowHTML(it, byDay) {
   <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}${staleCls(it)}"${staleTip(it)}>${it[key]}</div>
   <div class="time c-time">${byDay ? fmtTime(it.uploaded_at) : fmtAgo(it.uploaded_at)}</div></div>`;
 }
+// Upload age in a few characters: hours on the first day, then days.
+function ageShort(t) {
+  const s = Math.max(0, nowSec() - t);
+  return s < DAY ? `${Math.max(1, Math.floor(s / 3600))}h` : `${Math.floor(s / DAY)}d`;
+}
 function cardHTML(it) {
   return `<div class="card${S.focus === it.id ? " focus" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option">
   ${poster(it)}<i class="flag"></i><label class="selbox"><input class="sel" type="checkbox" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
-  <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${it.seeders} seeding</span></div></div>`;
+  <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${it.seeders} seeding</span><span title="Uploaded ${fmtWhen(it.uploaded_at)}">${ageShort(it.uploaded_at)}</span></div></div>`;
 }
 let shown = [];
 function render() {
