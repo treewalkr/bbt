@@ -210,6 +210,37 @@ body:has(.drawer.open) .bin .count{font-size:18px}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:22px;width:min(520px,92vw)}
 dialog::backdrop{background:#0008}
 dialog.wide{width:min(760px,94vw)}
+/* Sync page */
+dialog.sp{width:min(860px,96vw)}
+.sp-top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+.sp-top h3{margin:0}
+.sp-acts{display:flex;gap:6px;flex-wrap:wrap}
+.sp button,.sp input[type=date]{border:1px solid var(--line);background:var(--raise);color:var(--text);border-radius:var(--r-s);padding:6px 10px;font:inherit;font-size:13px}
+.sp button:hover:not(:disabled){border-color:var(--muted)}
+.sp button:disabled{opacity:.5}
+.sp button.primary{background:var(--new);border-color:var(--new);color:#fff}
+.sp-card{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:12px 0}
+.sp-card h4{margin:0 0 8px;color:var(--muted);font-weight:500;font-size:13px}
+.sp-card p{margin:4px 0;font-size:13px}
+.sp-card .hint,.sp .hint{color:var(--faint);font-size:12px}
+.sp .warn{color:var(--text)}
+.sp-bars{display:flex;align-items:flex-end;gap:2px;height:56px;margin-top:10px}
+.sp-bars i{flex:1;min-width:2px;border-radius:2px 2px 0 0;background:var(--faint)}
+.sp-bars i.fresh{background:var(--got)}
+.sp-bars i.mid{background:var(--got);opacity:.5}
+.sp-axis{display:flex;justify-content:space-between;font-size:11px;color:var(--faint);margin-top:4px}
+.sp-key{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--faint);margin-top:6px}
+.sp-key i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px;background:var(--faint)}
+.sp-key i.fresh{background:var(--got)}
+.sp-key i.mid{background:var(--got);opacity:.5}
+.sp-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0}
+.sp-prog{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin:8px 0}
+.sp-prog i{display:block;height:100%;background:var(--new)}
+.sp-log{width:100%;border-collapse:collapse;font-size:12px}
+.sp-log td,.sp-log th{padding:4px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.sp-log th{font-weight:500;color:var(--faint);font-size:11px}
+.sp-log td.n{text-align:right;font-variant-numeric:tabular-nums}
+.sp-log tr.bad td{color:var(--muted)}
 /* Ranking report */
 .rr-head{display:flex;justify-content:flex-end;font-size:13px;color:var(--muted)}
 .rr-head select{margin-left:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:var(--r-s);padding:4px 8px}

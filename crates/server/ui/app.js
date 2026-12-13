@@ -1309,6 +1309,120 @@ $("#syncBtn").onclick = doSync;
 $("#helpBtn").onclick = () => $("#help").showModal();
 $("#setBtn").onclick = () => $("#settings").showModal();
 
+/* ===== sync page ===== */
+const SP = {data: null, timer: null, busy: false};
+const fmtDay = t => new Date(t * 1000).toLocaleDateString("en-GB", {day:"numeric", month:"short", year:"numeric", timeZone:"Asia/Bangkok"});
+const SP_KINDS = {sync:"Sync", top:"Most seeded", pass:"Counts, last 14 days", pass_old:"Counts, older", older:"Older page (scroll)", backfill:"Load older uploads"};
+const dayInput = t => new Date((t + ICT) * 1000).toISOString().slice(0, 10);
+const inputDay = v => Math.floor(Date.parse(v + "T00:00:00+07:00") / 1000);
+function spNow(d) {
+  const r = d.refresh, lines = [];
+  if (!r.enabled) lines.push("Background refreshing is off (BBT_REFRESH).");
+  else if (r.paused) lines.push(`<span class="warn">Stopped: ${esc(plainError(r.paused.reason))}</span>`);
+  else if (r.quiet_until) lines.push(`Quiet hours: background work starts again at ${fmtTime(r.quiet_until)}.`);
+  const pass = (p, next, what) => !p ? "" : !p.finished_at
+    ? `${what}: page ${p.next_page - (p.start_page ?? 0) + 1} of about ${Math.max(1, p.max_pages - (p.start_page ?? 0))}.`
+    : `${what}: refreshed ${fmtWhen(p.finished_at)}${next ? `, next ${fmtWhen(next)}` : ""}.`;
+  const b = d.backfill;
+  if (b?.status === "running") lines.push("Loading older uploads (below).");
+  lines.push(pass(r.pass, r.next_pass_at, "Counts, last 14 days"));
+  lines.push(pass(r.pass_old, r.next_pass_old_at, "Counts, older days"));
+  const ls = d.sync.last_sync;
+  lines.push(d.sync.running ? "A sync or list read is running." : ls ? `Last sync ${fmtWhen(ls.finished_at)}: ${ls.new_count} new. Background sync every 15 minutes.` : "Not synced yet.");
+  lines.push(`Most seeded read ${d.top_fetched_at ? fmtWhen(d.top_fetched_at) : "never"}.`);
+  return `<section class="sp-card"><h4>Now</h4>${lines.filter(Boolean).map(l => `<p>${l}</p>`).join("")}
+    <p class="hint">Today: ${plural(r.requests_today ?? 0, "tracker request")} · background pace up to ${r.per_min} a minute${r.quiet ? ` · quiet ${String(r.quiet.from).padStart(2, "0")}:00–${String(r.quiet.to).padStart(2, "0")}:00` : ""}</p></section>`;
+}
+function spCoverage(d) {
+  const c = d.coverage;
+  if (!c.from) return `<section class="sp-card"><h4>What bbt has</h4><p>Nothing yet: sync once first.</p></section>`;
+  const days = c.days, max = Math.max(1, ...days.map(x => x.uploads));
+  const cls = h => h < 5 ? "fresh" : h < 24 ? "mid" : "";
+  const n = Math.round((d.now - c.from) / DAY);
+  return `<section class="sp-card"><h4>What bbt has</h4>
+    <p>Every upload from <b>${fmtDay(c.from)}</b> to now: ${plural(n, "day")}, ${(c.torrents ?? 0).toLocaleString("en-GB")} torrents, about ${Math.round(c.uploads_per_day)} a day.</p>
+    <div class="sp-bars" role="img" aria-label="Uploads per day, coloured by how fresh their counts are">${days.map(x => `<i class="${cls(x.age_h)}" style="height:${Math.max(4, Math.round(x.uploads / max * 100))}%" title="${fmtDay(x.day)}: ${x.uploads} uploads, counts about ${x.age_h < 1 ? "under an hour" : Math.round(x.age_h) + " h"} old"></i>`).join("")}</div>
+    <div class="sp-axis"><span>${days.length ? fmtDay(days[0].day) : ""}</span><span>today</span></div>
+    <div class="sp-key"><span><i class="fresh"></i>counts under 5 h old</span><span><i class="mid"></i>under a day</span><span><i></i>older</span></div></section>`;
+}
+function spEstimate(d, target) {
+  const c = d.coverage, per = c.uploads_per_day || 300;
+  const days = Math.max(0, (c.from - target) / DAY), pages = Math.ceil(days * per / 50);
+  const mins = Math.ceil(pages * (d.refresh.gap_secs ?? 30) / 60), left = d.budget.left;
+  const spread = pages > left ? ` Today's budget covers ${left}; the rest continues ${pages - left > d.budget.per_day ? `over ${Math.ceil((pages - left) / d.budget.per_day)} more days` : "tomorrow"}.` : "";
+  return pages ? `About ${plural(pages, "page")}, ${Math.round(days * per).toLocaleString("en-GB")} torrents, ${mins < 60 ? plural(mins, "minute") : `${(mins / 60).toFixed(1)} hours`} at the background pace.${spread}` : "bbt already has every upload from then.";
+}
+function spOlder(d) {
+  const c = d.coverage, b = d.backfill;
+  if (!c.from) return "";
+  const head = `<h4>Load older uploads</h4>`;
+  if (b && (b.status === "running" || b.status === "waiting")) {
+    const span = Math.max(1, b.from - b.target), done = Math.min(1, Math.max(0, (b.from - c.from) / span));
+    return `<section class="sp-card">${head}
+      <p>Going back to <b>${fmtDay(b.target)}</b>: reached ${fmtDay(c.from)} · ${plural(b.pages, "page")} · ${b.added} new torrents</p>
+      <div class="sp-prog" role="progressbar" aria-valuenow="${Math.round(done * 100)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${Math.round(done * 100)}%"></i></div>
+      <div class="sp-row"><span class="hint">${b.status === "waiting" ? "Today's page budget is used up: it carries on tomorrow." : d.refresh.paused ? "Held while background work is stopped." : d.refresh.quiet_until ? `Held for quiet hours until ${fmtTime(d.refresh.quiet_until)}.` : `One page every ${d.refresh.gap_secs ?? 30} seconds or so.`} ${d.budget.left} of ${d.budget.per_day} pages left today.</span><button type="button" data-sp="stop">Stop</button></div></section>`;
+  }
+  const min = d.now - d.budget.max_days_back * DAY, def = Math.max(min, c.from - 7 * DAY);
+  const last = b?.status === "done" ? `<p class="hint">Last run: loaded back to ${fmtDay(b.target)}, ${plural(b.pages, "page")}, ${b.added} new torrents.</p>`
+    : b?.status === "stopped" ? `<p class="hint">Last run stopped at ${fmtDay(c.from)} after ${plural(b.pages, "page")}.</p>` : "";
+  return `<section class="sp-card">${head}
+    <div class="sp-row"><label for="spTarget">Go back to</label><input type="date" id="spTarget" min="${dayInput(min)}" max="${dayInput(c.from - DAY)}" value="${dayInput(def)}">
+    <button type="button" class="primary" data-sp="start" ${d.budget.left ? "" : "disabled"}>Start</button></div>
+    <p id="spEst">${spEstimate(d, def)}</p>
+    <p class="hint">${d.budget.left} of ${d.budget.per_day} older pages left today, shared with scrolling to the end of Everything. Runs in the background at the background pace; you can close this page.</p>${last}</section>`;
+}
+function spActivity(d) {
+  if (!d.activity.length) return `<section class="sp-card"><h4>Recent activity</h4><p class="hint">Nothing yet.</p></section>`;
+  return `<section class="sp-card"><h4>Recent activity</h4><div class="rr-wrap"><table class="sp-log"><thead><tr><th>When</th><th>What</th><th class="n">Pages</th><th class="n">New</th><th>How it ended</th></tr></thead><tbody>
+    ${d.activity.map(a => `<tr class="${/^stopped:/.test(a.detail) ? "bad" : ""}"><td>${fmtWhen(a.started_at)}${a.finished_at - a.started_at > 90 ? `<br><span class="hint">to ${fmtTime(a.finished_at)}</span>` : ""}</td><td>${esc(SP_KINDS[a.kind] ?? a.kind)}</td><td class="n">${a.pages}</td><td class="n">${a.new_count || ""}</td><td>${esc(/^stopped:/.test(a.detail) ? "Stopped: " + plainError(a.detail.slice(8)) : a.detail)}</td></tr>`).join("")}
+    </tbody></table></div></section>`;
+}
+function renderSyncPage() {
+  const d = SP.data; if (!d) return;
+  const r = d.refresh, wait = Math.ceil(d.sync.cooldown_seconds / 60);
+  $("#spActs").innerHTML = `<button type="button" data-sp="sync" ${d.sync.running || wait || SP.busy ? "disabled" : ""}>${wait ? `Sync again in ${wait} min` : "Sync now"}</button>
+    <button type="button" data-sp="top" ${d.sync.running || SP.busy ? "disabled" : ""}>Refresh most seeded</button>
+    ${r.enabled ? r.paused ? `<button type="button" data-sp="resume">Resume background</button>` : `<button type="button" data-sp="pause">Pause background</button>` : ""}`;
+  // Keep a date being picked: only the parts around it are redrawn.
+  const picked = $("#spTarget")?.value;
+  $("#spBody").innerHTML = spNow(d) + spCoverage(d) + spOlder(d) + spActivity(d);
+  const inp = $("#spTarget");
+  if (inp && picked && picked >= inp.min && picked <= inp.max) { inp.value = picked; $("#spEst").textContent = spEstimate(d, inputDay(picked)); }
+}
+async function loadSyncPage() {
+  try { SP.data = await api("GET", "/api/syncpage"); renderSyncPage(); }
+  catch (e) { $("#spBody").innerHTML = `<p class="err">Couldn't load the sync page. ${esc(e.message)}</p>`; }
+}
+function openSyncPage() {
+  const dlg = $("#syncPage");
+  if (!dlg.open) dlg.showModal();
+  loadSyncPage();
+  clearInterval(SP.timer);
+  SP.timer = setInterval(() => { if (dlg.open && document.visibilityState === "visible" && !dlg.querySelector("input:focus")) loadSyncPage(); }, 5000);
+}
+$("#spBtn").onclick = openSyncPage;
+$("#syncPage").addEventListener("close", () => { clearInterval(SP.timer); if (location.hash === "#sync") history.replaceState(null, "", location.pathname); loadKeepingPlace(); });
+$("#syncPage").addEventListener("input", e => { if (e.target.id === "spTarget" && e.target.value && SP.data) $("#spEst").textContent = spEstimate(SP.data, inputDay(e.target.value)); });
+$("#syncPage").addEventListener("click", async e => {
+  const act = e.target.closest("[data-sp]")?.dataset.sp; if (!act || SP.busy) return;
+  SP.busy = true; renderSyncPage();
+  try {
+    if (act === "start") {
+      const v = $("#spTarget").value;
+      if (!v) throw new Error("Pick a date first.");
+      await api("POST", "/api/backfill", {target: inputDay(v)});
+    } else if (act === "stop") await api("POST", "/api/backfill/stop");
+    else if (act === "pause") await api("POST", "/api/refresh/pause");
+    else if (act === "resume") await api("POST", "/api/refresh/resume");
+    else if (act === "top") await api("POST", "/api/top");
+    else if (act === "sync") { SP.busy = false; await loadSyncPage(); doSync().then(loadSyncPage); return; }
+  } catch (err) { toast(plainError(err.message), false); }
+  finally { SP.busy = false; }
+  await loadSyncPage();
+});
+if (location.hash === "#sync") openSyncPage();
+
 /* ===== ranking models ===== */
 async function loadModels() {
   try {

@@ -62,9 +62,17 @@ apart) so the order and counts match the site, at most once every 10 minutes; in
 it shows the copy from the last read. Like New, it lists only unmarked torrents, so
 marking one takes it off the list.
 
-To go further back, open **Everything**, pick a **From** date and scroll to the end:
-each load reads exactly one older tracker page, up to 40 pages a day, and stops at
-the From date.
+To go further back, open the **Sync page** (the button beside **Sync now**), pick a date
+under **Load older uploads** and press **Start**: bbt reads older list pages one at a time
+at the background pace until it has every upload back to that date, and you can close the
+page meanwhile. Scrolling to the end of **Everything** also loads one older page per
+load. Both share a budget of 120 older pages a day (about 20 days of uploads); a load
+that needs more carries on the next day.
+
+The Sync page also shows what the background loop is doing, how many tracker requests
+bbt made today, every day bbt has uploads for (coloured by how fresh their counts are),
+and the last 50 syncs, list reads and passes. **Pause background** stops all background
+work until **Resume**.
 
 ## Background refreshing
 
@@ -72,7 +80,9 @@ While the server runs, it keeps counts fresh a list page (50 torrents) at a time
 
 - every 15 minutes, a sync like **Sync now**, so new uploads arrive on their own
 - every 4 hours, the 3 pages of **Most seeded**
-- every 4 hours, a pass over the newest pages back to the oldest unmarked torrent (about 185 pages today), spread over about 3 hours
+- older uploads back to a date, when started from the Sync page
+- every 4 hours, a pass over the last 14 days back to the oldest unmarked torrent (about 85 pages), spread over about 3 hours
+- once a day, a pass over the older days back to the oldest unmarked torrent, spread over about 12 hours
 
 At most 2 requests a minute (`BBT_REFRESH_PER_MIN`, 1 to 5), nothing from 02:00 to 08:00 (`BBT_QUIET_HOURS`), and a pass never reads past the range bbt already has every upload of. A captcha, a login problem, unread mail or any page bbt doesn't recognise stops it until you press **Resume** under the sync button; a network error only waits 5 minutes. `BBT_REFRESH=off` turns it off.
 
