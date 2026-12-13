@@ -297,10 +297,12 @@ async fn set_marks(
         return Err(ApiError::bad_request("ids is empty"));
     }
     let now = chrono::Utc::now().timestamp();
-    let previous: Vec<Previous> = s
-        .store
-        .lock()
-        .await
+    let mut store = s.store.lock().await;
+    // Where each ranking model had these torrents, before the mark takes them out of New.
+    if let Err(e) = crate::evaluate::log_marks(&store, &body.ids, body.mark, now) {
+        eprintln!("ranking log: {e:#}");
+    }
+    let previous: Vec<Previous> = store
         .set_marks(&body.ids, body.mark, now)?
         .into_iter()
         .map(|(id, mark)| Previous { id, mark })

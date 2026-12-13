@@ -122,6 +122,23 @@ INSERT INTO snapshots (torrent_id, at, seeders, leechers, snatched)
     SELECT id, stats_at, seeders, leechers, snatched FROM torrents WHERE stats_at IS NOT NULL;
 ";
 
+/// Where each ranking model placed a torrent at the moment you marked it, among the
+/// unmarked torrents of the last two weeks (see `evaluate`). `rank` is 1-based; tied
+/// torrents share the average place. `scored` is 0 when the model had nothing to go on.
+const SCHEMA_V10: &str = "
+CREATE TABLE rank_log (
+    at         INTEGER NOT NULL,
+    torrent_id INTEGER NOT NULL,
+    grade      INTEGER NOT NULL,
+    model      TEXT    NOT NULL,
+    rank       REAL    NOT NULL,
+    pool       INTEGER NOT NULL,
+    scored     INTEGER NOT NULL
+);
+CREATE INDEX rank_log_model ON rank_log (model, at);
+CREATE INDEX rank_log_torrent ON rank_log (torrent_id);
+";
+
 /// Snapshots older than this are thinned to the last one of each day.
 pub const SNAPSHOT_FULL_DAYS: i64 = 45;
 
@@ -226,6 +243,10 @@ impl Store {
             tx.pragma_update(None, "user_version", 9)?;
             tx.commit()?;
         }
+        if version < 10 {
+            conn.execute_batch(SCHEMA_V10)?;
+            conn.pragma_update(None, "user_version", 10)?;
+        }
         Ok(Self { conn })
     }
 
@@ -329,6 +350,37 @@ impl Store {
                      AND n.at > s.at AND n.at / 86400 = s.at / 86400)",
             [now - SNAPSHOT_FULL_DAYS * 86_400],
         )?)
+    }
+
+    /// Snapshots at or before `until` of every torrent uploaded at or after
+    /// `uploaded_from`, oldest first.
+    pub fn snapshots_for_uploads(
+        &self,
+        uploaded_from: i64,
+        until: i64,
+    ) -> Result<std::collections::HashMap<u64, Vec<Snapshot>>> {
+        let mut out: std::collections::HashMap<u64, Vec<Snapshot>> = Default::default();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.torrent_id, s.at, s.seeders, s.leechers, s.snatched
+             FROM snapshots s JOIN torrents t ON t.id = s.torrent_id
+             WHERE t.uploaded_at >= ?1 AND s.at <= ?2 ORDER BY s.torrent_id, s.at",
+        )?;
+        let rows = stmt.query_map(params![uploaded_from, until], |r| {
+            Ok((
+                r.get::<_, u64>(0)?,
+                Snapshot {
+                    at: r.get(1)?,
+                    seeders: r.get(2)?,
+                    leechers: r.get(3)?,
+                    snatched: r.get(4)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (id, snap) = row?;
+            out.entry(id).or_default().push(snap);
+        }
+        Ok(out)
     }
 
     /// Every snapshot of these torrents at or before `until`, oldest first.

@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod config;
+pub mod evaluate;
 pub mod hosts;
 pub mod images;
 pub mod older;
