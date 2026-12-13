@@ -1,6 +1,8 @@
 //! bbt server: tracker client, SQLite store, sync and the local HTTP API.
 
+pub mod activity;
 pub mod api;
+pub mod backfill;
 pub mod config;
 pub mod evaluate;
 pub mod hosts;

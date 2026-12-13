@@ -1,10 +1,12 @@
 //! Keeping list counts fresh in the background, a list page (50 torrents) at a time and
-//! never one torrent at a time. Three jobs share one paced loop:
+//! never one torrent at a time. These jobs share one paced loop, in this order:
 //!
 //! - every 15 minutes, the normal sync (newest pages, back to the previous sync);
 //! - every 4 hours, the most seeded list (3 pages);
-//! - every 4 hours, a pass over the newest pages back to the oldest unmarked torrent,
-//!   spread over about 3 hours.
+//! - loading older uploads back to a date, when started from the sync page (`backfill`);
+//! - every 4 hours, a pass over the last 14 days back to the oldest unmarked torrent,
+//!   spread over about 3 hours;
+//! - once a day, a pass over the older unmarked torrents, spread over about 12 hours.
 //!
 //! Limits: one request at most every `60 / per_min` seconds, nothing during quiet
 //! hours, and a pass never reads further back than the range bbt has already loaded
@@ -28,10 +30,14 @@ use std::time::Duration;
 pub const SYNC_EVERY_SECS: i64 = 15 * 60;
 /// Most seeded list.
 pub const TOP_EVERY_SECS: i64 = 4 * 3600;
-/// A pass starts this long after the previous one started.
+/// A recent pass starts this long after the previous one started.
 pub const PASS_EVERY_SECS: i64 = 4 * 3600;
-/// A pass's pages are spread over this long, so it doesn't arrive as one burst.
+/// A recent pass's pages are spread over this long, so it doesn't arrive as one burst.
 pub const PASS_SPREAD_SECS: i64 = 3 * 3600;
+/// The recent pass covers this many days; the older ones are refreshed daily.
+pub const RECENT_DAYS: i64 = 14;
+pub const OLD_PASS_EVERY_SECS: i64 = 24 * 3600;
+pub const OLD_PASS_SPREAD_SECS: i64 = 12 * 3600;
 /// Ceiling on pages per pass, whatever the database holds.
 pub const PASS_HARD_MAX_PAGES: u32 = 400;
 /// Extra pages allowed beyond what the known torrents fill (uploads arriving mid-pass).
@@ -39,7 +45,43 @@ const PASS_SLACK_PAGES: u32 = 5;
 /// Quiet hours are local time, the same zone as the daily older-page budget.
 pub const LOCAL_OFFSET_SECS: i64 = 7 * 3600;
 
-const PASS_KEY: &str = "refresh_pass";
+/// The two count passes: the last `RECENT_DAYS` often, everything older daily.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Recent,
+    Old,
+}
+
+impl Lane {
+    fn key(self) -> &'static str {
+        match self {
+            Lane::Recent => "refresh_pass",
+            Lane::Old => "refresh_pass_old",
+        }
+    }
+
+    /// Name in the activity list.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Lane::Recent => "pass",
+            Lane::Old => "pass_old",
+        }
+    }
+
+    pub fn every(self) -> i64 {
+        match self {
+            Lane::Recent => PASS_EVERY_SECS,
+            Lane::Old => OLD_PASS_EVERY_SECS,
+        }
+    }
+
+    fn spread(self) -> i64 {
+        match self {
+            Lane::Recent => PASS_SPREAD_SECS,
+            Lane::Old => OLD_PASS_SPREAD_SECS,
+        }
+    }
+}
 const PAUSED_KEY: &str = "refresh_paused";
 
 /// `BBT_REFRESH` (`off` disables), `BBT_REFRESH_PER_MIN` (1–5, default 2) and
@@ -117,6 +159,10 @@ pub struct Pass {
     /// Stop once a page reaches torrents uploaded before this.
     pub horizon: i64,
     pub next_page: u32,
+    /// Where the pass began reading: 0, or near the start of the older days.
+    #[serde(default)]
+    pub start_page: u32,
+    /// Page number to stop before, whatever the pages show.
     pub max_pages: u32,
     pub refreshed: u32,
     pub finished_at: Option<i64>,
@@ -125,18 +171,19 @@ pub struct Pass {
 }
 
 impl Pass {
-    pub fn due(pass: Option<&Pass>, now: i64) -> bool {
+    pub fn due(pass: Option<&Pass>, now: i64, every: i64) -> bool {
         match pass {
             None => true,
             Some(p) if p.finished_at.is_none() => true,
-            Some(p) => now >= p.started_at + PASS_EVERY_SECS,
+            Some(p) => now >= p.started_at + every,
         }
     }
 
-    /// Wait between pages: the pass spread over `PASS_SPREAD_SECS`, never faster than
-    /// the allowed rate and never slower than one page every 10 minutes.
-    pub fn gap_secs(&self, rate_gap: i64) -> i64 {
-        (PASS_SPREAD_SECS / self.max_pages.max(1) as i64).clamp(rate_gap, 600)
+    /// Wait between pages: the pass spread over `spread`, never faster than the
+    /// allowed rate and never slower than one page every 10 minutes.
+    pub fn gap_secs(&self, rate_gap: i64, spread: i64) -> i64 {
+        let pages = self.max_pages.saturating_sub(self.start_page).max(1);
+        (spread / pages as i64).clamp(rate_gap, 600)
     }
 
     /// Count page `page` towards the pass. Errors when the layout isn't recognised.
@@ -167,22 +214,34 @@ impl Pass {
     }
 }
 
-/// A new pass back to the oldest unmarked torrent in the gap-free range, or `None`
-/// when there is nothing unmarked there.
-pub fn plan_pass(store: &Store, now: i64) -> Result<Option<Pass>> {
+/// A new pass for `lane` back to the oldest unmarked torrent in the gap-free range,
+/// or `None` when there is nothing unmarked in that lane's days.
+pub fn plan_pass(store: &Store, now: i64, lane: Lane) -> Result<Option<Pass>> {
     let Some(floor) = gap_free_from(store)? else {
         return Ok(None);
     };
-    let Some(horizon) = store.oldest_new_since(floor)? else {
+    let Some(oldest_new) = store.oldest_new_since(floor)? else {
         return Ok(None);
+    };
+    let edge = now - RECENT_DAYS * 86_400;
+    let (horizon, start_page) = match lane {
+        Lane::Recent => (oldest_new.max(edge), 0),
+        Lane::Old if oldest_new < edge => {
+            // Start a little before where the older days begin: uploads arriving since
+            // only push pages further back, so starting early skips nothing.
+            let newer = store.count_uploaded_since(edge)?;
+            (oldest_new, ((newer / 50) as u32).saturating_sub(2))
+        }
+        Lane::Old => return Ok(None),
     };
     let known = store.count_uploaded_since(horizon)?;
     let pages = known.div_ceil(50) as u32 + PASS_SLACK_PAGES;
     Ok(Some(Pass {
         started_at: now,
         horizon,
-        next_page: 0,
-        max_pages: pages.min(PASS_HARD_MAX_PAGES),
+        next_page: start_page,
+        start_page,
+        max_pages: pages.min(start_page + PASS_HARD_MAX_PAGES),
         refreshed: 0,
         finished_at: None,
         end: None,
@@ -199,14 +258,14 @@ fn gap_free_from(store: &Store) -> Result<Option<i64>> {
     }
 }
 
-pub fn load_pass(store: &Store) -> Result<Option<Pass>> {
+pub fn load_pass(store: &Store, lane: Lane) -> Result<Option<Pass>> {
     Ok(store
-        .get(PASS_KEY)?
+        .get(lane.key())?
         .and_then(|v| serde_json::from_str(&v).ok()))
 }
 
-fn save_pass(store: &Store, pass: &Pass) -> Result<()> {
-    store.set(PASS_KEY, &serde_json::to_string(pass)?)
+fn save_pass(store: &Store, pass: &Pass, lane: Lane) -> Result<()> {
+    store.set(lane.key(), &serde_json::to_string(pass)?)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -225,6 +284,11 @@ pub fn resume(store: &Store) -> Result<()> {
     store.set(PAUSED_KEY, "")
 }
 
+/// Stop background work until Resume, by request.
+pub fn pause_by_user(store: &Store, now: i64) -> Result<()> {
+    pause(store, now, "paused by you")
+}
+
 fn pause(store: &Store, now: i64, reason: &str) -> Result<()> {
     let p = Paused {
         at: now,
@@ -235,9 +299,10 @@ fn pause(store: &Store, now: i64, reason: &str) -> Result<()> {
 
 /// What the UI shows about background refreshing.
 pub fn status(store: &Store, set: &Settings, now: i64) -> Result<Value> {
-    let pass = load_pass(store)?;
-    let next_pass_at = match &pass {
-        Some(p) if p.finished_at.is_some() => Some(p.started_at + PASS_EVERY_SECS),
+    let pass = load_pass(store, Lane::Recent)?;
+    let pass_old = load_pass(store, Lane::Old)?;
+    let next = |p: &Option<Pass>, lane: Lane| match p {
+        Some(p) if p.finished_at.is_some() => Some(p.started_at + lane.every()),
         _ => None,
     };
     Ok(json!({
@@ -246,8 +311,12 @@ pub fn status(store: &Store, set: &Settings, now: i64) -> Result<Value> {
         "quiet": set.quiet.map(|(a, b)| json!({ "from": a, "to": b })),
         "quiet_until": if set.enabled { quiet_until(set.quiet, now) } else { None },
         "paused": paused(store)?,
+        "next_pass_at": next(&pass, Lane::Recent),
+        "next_pass_old_at": next(&pass_old, Lane::Old),
         "pass": pass,
-        "next_pass_at": next_pass_at,
+        "pass_old": pass_old,
+        "gap_secs": set.gap_secs(),
+        "requests_today": crate::activity::requests_today(store, now)?,
     }))
 }
 
@@ -271,7 +340,8 @@ impl<S: PageSource> PageSource for Paced<S> {
 enum Tick {
     Ran {
         requests: u32,
-        pass_gap: Option<i64>,
+        /// When a pass ran: its lane and the wait before its next page.
+        pass_gap: Option<(Lane, i64)>,
     },
     Idle,
     Busy,
@@ -294,14 +364,16 @@ pub async fn run(s: Arc<AppState>) {
         ))
     );
     let gap = set.gap_secs();
-    let mut pass_next_at = 0;
+    let mut pass_next_at = [0, 0];
+    let mut counted = 0;
     tokio::time::sleep(Duration::from_secs(20)).await; // let start-up settle
     loop {
         let now = chrono::Utc::now().timestamp();
+        count_requests(&s, now, &mut counted).await;
         let wait = match tick(&s, cfg, &set, now, pass_next_at).await {
             Ok(Tick::Ran { requests, pass_gap }) => {
-                if let Some(g) = pass_gap {
-                    pass_next_at = now + g;
+                if let Some((lane, g)) = pass_gap {
+                    pass_next_at[lane as usize] = now + g;
                 }
                 gap * requests.max(1) as i64
             }
@@ -325,6 +397,18 @@ pub async fn run(s: Arc<AppState>) {
     }
 }
 
+/// Add every tracker request made since the last call (by any part of bbt: they all
+/// share one client) to today's count.
+async fn count_requests(s: &AppState, now: i64, counted: &mut u32) {
+    let Some(total) = s.client.lock().await.as_ref().map(|c| c.requests()) else {
+        return;
+    };
+    let new = total.saturating_sub(*counted);
+    if new > 0 && crate::activity::count_requests(&*s.store.lock().await, now, new).is_ok() {
+        *counted = total;
+    }
+}
+
 fn is_network(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<tracker::Error>(),
@@ -337,7 +421,7 @@ async fn tick(
     cfg: &Config,
     set: &Settings,
     now: i64,
-    pass_next_at: i64,
+    pass_next_at: [i64; 2],
 ) -> Result<Tick> {
     let job = {
         let store = s.store.lock().await;
@@ -353,8 +437,13 @@ async fn tick(
         } else if since(store.get(top::ATTEMPT_KEY)?.and_then(|v| v.parse().ok())) >= TOP_EVERY_SECS
         {
             Job::Top
-        } else if now >= pass_next_at && Pass::due(load_pass(&store)?.as_ref(), now) {
-            Job::Pass
+        } else if crate::backfill::due(&store, now)? {
+            Job::Backfill
+        } else if let Some(lane) = [Lane::Recent, Lane::Old].into_iter().find(|&l| {
+            now >= pass_next_at[l as usize]
+                && load_pass(&store, l).is_ok_and(|p| Pass::due(p.as_ref(), now, l.every()))
+        }) {
+            Job::Pass(lane)
         } else {
             return Ok(Tick::Idle);
         }
@@ -378,6 +467,7 @@ async fn tick(
         gap,
         started: false,
     };
+    use crate::activity::record;
     let result = match job {
         Job::Sync => {
             let out = sync::run(
@@ -391,14 +481,80 @@ async fn tick(
                 Ok(Outcome::Done(r)) if matches!(r.stop, Stop::LayoutChanged | Stop::EmptyPage) => {
                     Err(anyhow::anyhow!("sync {}", r.stop.describe()))
                 }
-                other => other.map(|_| None),
+                Ok(Outcome::Done(r)) => {
+                    let end = chrono::Utc::now().timestamp();
+                    record(
+                        &store,
+                        now,
+                        end,
+                        "sync",
+                        r.pages,
+                        r.new_count,
+                        r.stop.describe(),
+                    )
+                    .map(|_| None)
+                }
+                Ok(Outcome::CoolingDown { .. }) => Ok(None),
+                Err(e) => Err(e),
             }
         }
-        Job::Top => top::refresh(&mut store, &mut shared(Site::top_seeded_page), now)
-            .await
-            .map(|_| None),
-        Job::Pass => pass_page(&mut store, &mut shared(Site::list_page), now).await,
+        Job::Top => match top::refresh(&mut store, &mut shared(Site::top_seeded_page), now).await {
+            Ok(top::Outcome::Done { pages, count }) => {
+                let end = chrono::Utc::now().timestamp();
+                record(
+                    &store,
+                    now,
+                    end,
+                    "top",
+                    pages,
+                    0,
+                    &format!("{count} torrents"),
+                )
+                .map(|_| None)
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(e),
+        },
+        Job::Backfill => {
+            match crate::backfill::step(&mut store, &mut shared(Site::list_page), now).await {
+                Ok(Some(b)) => record(
+                    &store,
+                    b.started_at,
+                    now,
+                    "backfill",
+                    b.pages,
+                    b.added,
+                    "done",
+                )
+                .map(|_| None),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        Job::Pass(lane) => {
+            match pass_page(&mut store, &mut shared(Site::list_page), now, lane).await {
+                Ok(Some(p)) => {
+                    if p.finished_at.is_some() {
+                        let pages = p.next_page - p.start_page;
+                        let end = p.end.clone().unwrap_or_default();
+                        record(&store, p.started_at, now, lane.kind(), pages, 0, &end)?;
+                    }
+                    Ok(Some((lane, p)))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
     };
+    if let Err(e) = &result {
+        let kind = match job {
+            Job::Sync => "sync",
+            Job::Top => "top",
+            Job::Backfill => "backfill",
+            Job::Pass(lane) => lane.kind(),
+        };
+        record(&store, now, now, kind, 0, 0, &format!("stopped: {e:#}"))?;
+    }
     let requests = {
         let client = s.client.lock().await;
         let client = client.as_ref().expect("client was just set");
@@ -408,14 +564,16 @@ async fn tick(
     let pass = result?;
     Ok(Tick::Ran {
         requests,
-        pass_gap: pass.map(|p| p.gap_secs(set.gap_secs())),
+        pass_gap: pass.map(|(lane, p)| (lane, p.gap_secs(set.gap_secs(), lane.spread()))),
     })
 }
 
+#[derive(Clone, Copy)]
 enum Job {
     Sync,
     Top,
-    Pass,
+    Backfill,
+    Pass(Lane),
 }
 
 /// Read the pass's next page (starting a new pass when one is due) and save its counts.
@@ -423,21 +581,36 @@ async fn pass_page(
     store: &mut Store,
     source: &mut impl PageSource,
     now: i64,
+    lane: Lane,
 ) -> Result<Option<Pass>> {
-    let mut pass = match load_pass(store)? {
+    let mut pass = match load_pass(store, lane)? {
         Some(p) if p.finished_at.is_none() => p,
-        _ => match plan_pass(store, now)? {
+        _ => match plan_pass(store, now, lane)? {
             Some(p) => {
-                save_pass(store, &p)?;
+                save_pass(store, &p, lane)?;
                 p
             }
-            None => return Ok(None),
+            None => {
+                // Nothing to refresh in this lane: count it as done so it waits a turn.
+                let idle = Pass {
+                    started_at: now,
+                    horizon: now,
+                    next_page: 0,
+                    start_page: 0,
+                    max_pages: 0,
+                    refreshed: 0,
+                    finished_at: Some(now),
+                    end: Some("nothing unmarked".into()),
+                };
+                save_pass(store, &idle, lane)?;
+                return Ok(None);
+            }
         },
     };
     let page = source.fetch_page(pass.next_page).await?;
     pass.step(&page, now)?;
     store.upsert_torrents(&page.torrents, now)?;
-    save_pass(store, &pass)?;
+    save_pass(store, &pass, lane)?;
     if pass.finished_at.is_some() {
         store.thin_snapshots(now)?;
     }
@@ -534,18 +707,54 @@ mod tests {
     #[test]
     fn plans_back_to_the_oldest_unmarked_in_the_gap_free_range() {
         let mut s = Store::open_in_memory().unwrap();
-        assert_eq!(plan_pass(&s, 10_000).unwrap(), None, "never synced");
+        assert_eq!(
+            plan_pass(&s, 10_000, Lane::Recent).unwrap(),
+            None,
+            "never synced"
+        );
         let all: Vec<_> = (1..=120).map(|i| t(i, 1_000 + i as i64)).collect();
         s.upsert_torrents(&all, 1).unwrap();
         s.upsert_torrents(&[t(999, 10)], 1).unwrap(); // from Top, long before
         s.set("older_frontier", "1000").unwrap();
         s.set_marks(&[1, 2, 3], Some(Mark::Viewed), 1).unwrap();
-        let p = plan_pass(&s, 10_000).unwrap().unwrap();
+        let p = plan_pass(&s, 10_000, Lane::Recent).unwrap().unwrap();
         assert_eq!(p.horizon, 1_004);
         assert_eq!(p.max_pages, 117u32.div_ceil(50) + PASS_SLACK_PAGES);
         let ids: Vec<u64> = (1..=120).collect();
         s.set_marks(&ids, Some(Mark::Viewed), 1).unwrap();
-        assert_eq!(plan_pass(&s, 10_000).unwrap(), None, "nothing unmarked");
+        assert_eq!(
+            plan_pass(&s, 10_000, Lane::Recent).unwrap(),
+            None,
+            "nothing unmarked"
+        );
+    }
+
+    #[test]
+    fn splits_recent_and_older_days() {
+        let mut s = Store::open_in_memory().unwrap();
+        let day = 86_400;
+        let now = 100 * day;
+        // 200 uploads over the last 40 days, 5 a day, newest first.
+        let all: Vec<_> = (0..200)
+            .map(|i| t(i + 1, now - i as i64 * day / 5 - 1))
+            .collect();
+        s.upsert_torrents(&all, now).unwrap();
+        s.set("older_frontier", &(now - 41 * day).to_string())
+            .unwrap();
+        let recent = plan_pass(&s, now, Lane::Recent).unwrap().unwrap();
+        assert_eq!(
+            (recent.horizon, recent.start_page),
+            (now - RECENT_DAYS * day, 0)
+        );
+        let old = plan_pass(&s, now, Lane::Old).unwrap().unwrap();
+        assert_eq!(old.horizon, now - 199 * day / 5 - 1);
+        // 70 uploads in the last 14 days: page 1, started 2 pages early.
+        assert_eq!(old.start_page, 0);
+        assert_eq!(old.max_pages, 4 + PASS_SLACK_PAGES);
+        // Mark everything older than 14 days: no older pass.
+        let older: Vec<u64> = (71..=200).collect();
+        s.set_marks(&older, Some(Mark::Viewed), now).unwrap();
+        assert_eq!(plan_pass(&s, now, Lane::Old).unwrap(), None);
     }
 
     #[test]
@@ -554,6 +763,7 @@ mod tests {
             started_at: 0,
             horizon: 100,
             next_page: 0,
+            start_page: 0,
             max_pages: 10,
             refreshed: 0,
             finished_at: None,
@@ -563,8 +773,8 @@ mod tests {
         assert_eq!((p.next_page, p.refreshed, p.finished_at), (1, 2, None));
         p.step(&page(vec![t(3, 150), t(4, 90)]), 6).unwrap();
         assert_eq!(p.finished_at, Some(6));
-        assert!(Pass::due(Some(&p), PASS_EVERY_SECS));
-        assert!(!Pass::due(Some(&p), PASS_EVERY_SECS - 1));
+        assert!(Pass::due(Some(&p), PASS_EVERY_SECS, PASS_EVERY_SECS));
+        assert!(!Pass::due(Some(&p), PASS_EVERY_SECS - 1, PASS_EVERY_SECS));
 
         let mut p = Pass {
             finished_at: None,
@@ -592,14 +802,22 @@ mod tests {
             started_at: 0,
             horizon: 0,
             next_page: 0,
+            start_page: 0,
             max_pages,
             refreshed: 0,
             finished_at: None,
             end: None,
         };
-        assert_eq!(p(190).gap_secs(30), PASS_SPREAD_SECS / 190);
-        assert_eq!(p(400).gap_secs(30), 30);
-        assert_eq!(p(3).gap_secs(30), 600);
+        assert_eq!(
+            p(190).gap_secs(30, PASS_SPREAD_SECS),
+            PASS_SPREAD_SECS / 190
+        );
+        assert_eq!(p(400).gap_secs(30, PASS_SPREAD_SECS), 30);
+        assert_eq!(p(3).gap_secs(30, PASS_SPREAD_SECS), 600);
+        assert_eq!(
+            p(190).gap_secs(30, OLD_PASS_SPREAD_SECS),
+            OLD_PASS_SPREAD_SECS / 190
+        );
     }
 
     struct Pages(Vec<ListPage>);
@@ -622,11 +840,17 @@ mod tests {
         let mut fresh = vec![t(1, 300), t(2, 200)];
         fresh.iter_mut().for_each(|t| t.seeders = 77);
         let mut src = Pages(vec![page(fresh), page(vec![t(3, 100), t(9, 50)])]);
-        let p = pass_page(&mut s, &mut src, 500).await.unwrap().unwrap();
+        let p = pass_page(&mut s, &mut src, 500, Lane::Recent)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((p.next_page, p.finished_at), (1, None));
-        let p = pass_page(&mut s, &mut src, 600).await.unwrap().unwrap();
+        let p = pass_page(&mut s, &mut src, 600, Lane::Recent)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(p.finished_at, Some(600));
-        assert_eq!(load_pass(&s).unwrap(), Some(p));
+        assert_eq!(load_pass(&s, Lane::Recent).unwrap(), Some(p));
         let rows = s.list_torrents(&Default::default()).unwrap();
         assert!(
             rows.iter()

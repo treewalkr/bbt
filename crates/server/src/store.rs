@@ -139,6 +139,19 @@ CREATE INDEX rank_log_model ON rank_log (model, at);
 CREATE INDEX rank_log_torrent ON rank_log (torrent_id);
 ";
 
+/// What was asked of the tracker, for the sync page (see `activity`).
+const SCHEMA_V11: &str = "
+CREATE TABLE activity (
+    id          INTEGER PRIMARY KEY,
+    started_at  INTEGER NOT NULL,
+    finished_at INTEGER NOT NULL,
+    kind        TEXT    NOT NULL,
+    pages       INTEGER NOT NULL,
+    new_count   INTEGER NOT NULL,
+    detail      TEXT    NOT NULL
+);
+";
+
 /// Snapshots older than this are thinned to the last one of each day.
 pub const SNAPSHOT_FULL_DAYS: i64 = 45;
 
@@ -246,6 +259,10 @@ impl Store {
         if version < 10 {
             conn.execute_batch(SCHEMA_V10)?;
             conn.pragma_update(None, "user_version", 10)?;
+        }
+        if version < 11 {
+            conn.execute_batch(SCHEMA_V11)?;
+            conn.pragma_update(None, "user_version", 11)?;
         }
         Ok(Self { conn })
     }

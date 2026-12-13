@@ -6,10 +6,16 @@
 //! when the loader jumps more than one page, so the state remembers whether the page
 //! about to be read directly follows a page that reached the gap-free boundary.
 
+use crate::store::Store;
+use crate::sync::PageSource;
+use anyhow::{Result, bail};
 use bbt_domain::ListPage;
 
-/// Tracker pages the user may load per day by scrolling (~2,000 uploads, ~4 days).
-pub const DAILY_PAGE_BUDGET: u32 = 40;
+/// Older tracker pages allowed per day, by scrolling and by the sync page together
+/// (~6,000 uploads, ~20 days).
+pub const DAILY_PAGE_BUDGET: u32 = 120;
+/// The budget's day is local time (UTC+7).
+const LOCAL_OFFSET_SECS: i64 = 7 * 3600;
 pub const PER_PAGE: u64 = 50;
 
 /// Where the loader stands between requests.
@@ -113,6 +119,92 @@ pub fn step(at: Cursor, page: &ListPage, frontier: i64) -> Option<Step> {
 pub fn initial_page(known_newer: u64, uploads_per_sec: f64, secs_since_sync: i64) -> u32 {
     let since = (uploads_per_sec * secs_since_sync.max(0) as f64) as u64;
     ((known_newer + since) / PER_PAGE) as u32
+}
+
+/// The budget's day for `now`, as `YYYY-MM-DD`.
+pub fn today(now: i64) -> String {
+    chrono::DateTime::from_timestamp(now + LOCAL_OFFSET_SECS, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Oldest upload time reached without gaps: the stored older-page boundary, or the
+/// oldest synced upload before any older page was loaded.
+pub fn coverage_from(store: &Store) -> Result<Option<i64>> {
+    match store.get("older_frontier")?.and_then(|v| v.parse().ok()) {
+        Some(t) => Ok(Some(t)),
+        None => Ok(store.summary(None)?.oldest_uploaded_at),
+    }
+}
+
+/// Pages left in today's budget.
+pub fn pages_left(store: &Store, now: i64) -> Result<u32> {
+    Ok(budget_left(
+        store.get("older_budget")?.as_deref(),
+        &today(now),
+    ))
+}
+
+/// What reading one older page did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Loaded {
+    /// Today's budget is used up; nothing was read.
+    NoBudget,
+    Page {
+        page: u32,
+        added: u32,
+        outcome: Outcome,
+        frontier: i64,
+        budget_left: u32,
+    },
+}
+
+/// Read the next older page, extend the gap-free range and spend one page of budget.
+pub async fn load_one(store: &mut Store, source: &mut impl PageSource, now: i64) -> Result<Loaded> {
+    let today = today(now);
+    if budget_left(store.get("older_budget")?.as_deref(), &today) == 0 {
+        return Ok(Loaded::NoBudget);
+    }
+    let Some(frontier) = coverage_from(store)? else {
+        bail!("sync once before loading older uploads");
+    };
+    let cursor = match store.get("older_cursor")?.and_then(|c| c.parse().ok()) {
+        Some(page) => Cursor {
+            page,
+            linked: store.get("older_linked")?.as_deref() == Some("1"),
+        },
+        None => {
+            let known = store.count_uploaded_since(frontier)?;
+            let last = store.last_sync()?.map_or(now, |r| r.started_at);
+            let rate = known as f64 / (last - frontier).max(3600) as f64;
+            Cursor {
+                page: initial_page(known, rate, now - last),
+                linked: false,
+            }
+        }
+    };
+    let result = source.fetch_page(cursor.page).await;
+    let budget = budget_after_use(store.get("older_budget")?.as_deref(), &today);
+    store.set("older_budget", &budget)?;
+    let page = result?;
+    if page.skipped > page.torrents.len() {
+        bail!("tracker page layout not recognised");
+    }
+    let Some(step) = step(cursor, &page, frontier) else {
+        bail!("tracker page {} was empty", cursor.page);
+    };
+    let added = store.upsert_torrents(&page.torrents, now)?;
+    store.set("older_frontier", &step.frontier.to_string())?;
+    store.set("older_cursor", &step.next.page.to_string())?;
+    store.set("older_linked", if step.next.linked { "1" } else { "0" })?;
+    Ok(Loaded::Page {
+        page: cursor.page,
+        added,
+        outcome: step.outcome,
+        frontier: step.frontier,
+        budget_left: budget_left(Some(&budget), &today),
+    })
 }
 
 /// Pages still allowed today given `used` stored as `"YYYY-MM-DD:count"`.
@@ -297,10 +389,19 @@ mod tests {
 
     #[test]
     fn daily_budget_resets_each_day() {
-        assert_eq!(budget_left(None, "2026-11-14"), 40);
-        assert_eq!(budget_left(Some("2026-11-14:39"), "2026-11-14"), 1);
-        assert_eq!(budget_left(Some("2026-11-14:45"), "2026-11-14"), 0);
-        assert_eq!(budget_left(Some("2026-11-13:40"), "2026-11-14"), 40);
+        let full = DAILY_PAGE_BUDGET;
+        assert_eq!(budget_left(None, "2026-11-14"), full);
+        let one_left = format!("2026-11-14:{}", full - 1);
+        assert_eq!(budget_left(Some(&one_left), "2026-11-14"), 1);
+        let over = format!("2026-11-14:{}", full + 5);
+        assert_eq!(budget_left(Some(&over), "2026-11-14"), 0);
+        assert_eq!(budget_left(Some("2026-11-13:40"), "2026-11-14"), full);
+        assert_eq!(
+            today(1_797_181_200),
+            "2026-12-14",
+            "local day starts at 17:00 UTC"
+        );
+        assert_eq!(today(1_797_181_199), "2026-12-13");
         assert_eq!(
             budget_after_use(Some("2026-11-14:3"), "2026-11-14"),
             "2026-11-14:4"

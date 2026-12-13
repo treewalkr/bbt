@@ -3,7 +3,7 @@
 use crate::config::{self, Config};
 use crate::hosts;
 use crate::images::ImageCache;
-use crate::older::{self, Cursor};
+use crate::older;
 use crate::queries::{Filter, Mark, Sort, View};
 use crate::refresh;
 use crate::store::Store;
@@ -81,6 +81,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/older", post(load_older))
         .route("/api/top", post(refresh_top))
         .route("/api/refresh/resume", post(resume_refresh))
+        .route("/api/refresh/pause", post(pause_refresh))
+        .route("/api/syncpage", get(sync_page))
+        .route("/api/backfill", post(start_backfill))
+        .route("/api/backfill/stop", post(stop_backfill))
         .route("/api/rank/models", get(rank_models))
         .route("/api/rank/report", get(rank_report))
         .route("/api/torrents/{id}/details", get(details))
@@ -193,7 +197,7 @@ async fn summary(
         "counts": sum,
         "last_sync": store.last_sync()?,
         "last_visit": store.get("last_visit")?.and_then(|v| v.parse::<i64>().ok()),
-        "coverage_from": coverage_from(&store)?,
+        "coverage_from": older::coverage_from(&store)?,
         "refresh": refresh::status(
             &store,
             &s.config.as_ref().map_or(refresh::Settings::off(), |c| c.refresh),
@@ -467,6 +471,22 @@ async fn run_sync(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
         store.set("cookies", &client.cookie_header())?;
         client.requests() - before // includes any details read between pages
     };
+    let end = chrono::Utc::now().timestamp();
+    match &outcome {
+        Ok(Outcome::Done(r)) => crate::activity::record(
+            &store,
+            now,
+            end,
+            "sync",
+            r.pages,
+            r.new_count,
+            r.stop.describe(),
+        )?,
+        Err(e) => {
+            crate::activity::record(&store, now, end, "sync", 0, 0, &format!("stopped: {e:#}"))?
+        }
+        _ => {}
+    }
     Ok(Json(match outcome? {
         Outcome::CoolingDown { seconds_left } => json!({
             "status": "cooling_down",
@@ -541,6 +561,18 @@ async fn refresh_top(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     };
     let outcome = top::refresh(&mut store, &mut source, now).await;
     store.set("cookies", &client.cookie_header())?;
+    if let Ok(top::Outcome::Done { pages, count }) = &outcome {
+        let end = chrono::Utc::now().timestamp();
+        crate::activity::record(
+            &store,
+            now,
+            end,
+            "top",
+            *pages,
+            0,
+            &format!("{count} torrents"),
+        )?;
+    }
     Ok(Json(match outcome? {
         top::Outcome::CoolingDown { seconds_left } => json!({
             "status": "cooling_down",
@@ -552,6 +584,93 @@ async fn refresh_top(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
             "count": count,
         }),
     }))
+}
+
+fn refresh_settings(s: &AppState) -> refresh::Settings {
+    s.config
+        .as_ref()
+        .map_or(refresh::Settings::off(), |c| c.refresh)
+}
+
+/// Stop background work until Resume.
+async fn pause_refresh(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    let store = s.store.lock().await;
+    let now = chrono::Utc::now().timestamp();
+    refresh::pause_by_user(&store, now)?;
+    Ok(Json(refresh::status(&store, &refresh_settings(&s), now)?))
+}
+
+/// Everything the sync page shows.
+async fn sync_page(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    // Its own connection: the per-day counts read every torrent.
+    let store = Store::open(&s.db_path)?;
+    let now = chrono::Utc::now().timestamp();
+    let from = older::coverage_from(&store)?;
+    let week = store.count_uploaded_since(now - 7 * 86_400)?;
+    Ok(Json(json!({
+        "now": now,
+        "refresh": refresh::status(&store, &refresh_settings(&s), now)?,
+        "sync": {
+            "running": s.sync_lock.try_lock().is_err(),
+            "last_sync": store.last_sync()?,
+            "cooldown_seconds": sync::cooldown_left(store.last_sync_attempt()?, now).unwrap_or(0),
+        },
+        "top_fetched_at": store.get(top::FETCHED_KEY)?.and_then(|v| v.parse::<i64>().ok()),
+        "coverage": {
+            "from": from,
+            "torrents": from.map(|f| store.count_uploaded_since(f)).transpose()?,
+            "uploads_per_day": week as f64 / 7.0,
+            "days": crate::activity::coverage_days(&store, from.unwrap_or(now), now)?,
+        },
+        "backfill": crate::backfill::load(&store)?,
+        "budget": {
+            "left": older::pages_left(&store, now)?,
+            "per_day": older::DAILY_PAGE_BUDGET,
+            "max_days_back": crate::backfill::MAX_DAYS_BACK,
+        },
+        "activity": crate::activity::recent(&store, 50)?,
+    })))
+}
+
+#[derive(Deserialize)]
+struct BackfillBody {
+    /// Load until bbt has every upload from this time on.
+    target: i64,
+}
+
+async fn start_backfill(
+    State(s): State<Arc<AppState>>,
+    Json(body): Json<BackfillBody>,
+) -> ApiResult<Value> {
+    if s.config.is_none() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tracker access is disabled".into(),
+        ));
+    }
+    let store = s.store.lock().await;
+    let now = chrono::Utc::now().timestamp();
+    let b = crate::backfill::start(&store, body.target, now)
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({ "backfill": b })))
+}
+
+async fn stop_backfill(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    let store = s.store.lock().await;
+    let now = chrono::Utc::now().timestamp();
+    let b = crate::backfill::stop(&store, now)?;
+    if let Some(b) = &b {
+        crate::activity::record(
+            &store,
+            b.started_at,
+            now,
+            "backfill",
+            b.pages,
+            b.added,
+            "stopped by you",
+        )?;
+    }
+    Ok(Json(json!({ "backfill": b })))
 }
 
 /// The ranking models, for the sort menu.
@@ -600,15 +719,6 @@ async fn resume_refresh(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     )?))
 }
 
-/// Oldest upload time reached without gaps: the stored older-page boundary, or the
-/// oldest synced upload before any older page was loaded.
-fn coverage_from(store: &Store) -> anyhow::Result<Option<i64>> {
-    match store.get("older_frontier")?.and_then(|v| v.parse().ok()) {
-        Some(t) => Ok(Some(t)),
-        None => Ok(store.summary(None)?.oldest_uploaded_at),
-    }
-}
-
 /// Load exactly one older tracker list page (the user scrolled to the end).
 async fn load_older(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     let Some(cfg) = s.config.as_ref() else {
@@ -621,78 +731,47 @@ async fn load_older(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
         return Err(ApiError(StatusCode::CONFLICT, "a sync is running".into()));
     };
     let now = chrono::Utc::now().timestamp();
-    let today = (chrono::Utc::now() + chrono::Duration::hours(7))
-        .format("%Y-%m-%d")
-        .to_string();
-
-    let (frontier, cursor) = {
-        let store = s.store.lock().await;
-        let left = older::budget_left(store.get("older_budget")?.as_deref(), &today);
-        if left == 0 {
-            return Ok(Json(json!({ "status": "budget", "budget_left": 0 })));
+    let mut store = Store::open(&s.db_path)?;
+    {
+        let mut client = s.client.lock().await;
+        if client.is_none() {
+            *client = Some(config::client(&store, cfg)?);
         }
-        let Some(frontier) = coverage_from(&store)? else {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "sync once before loading older uploads".into(),
-            ));
-        };
-        let cursor = match store.get("older_cursor")?.and_then(|c| c.parse().ok()) {
-            Some(page) => Cursor {
-                page,
-                linked: store.get("older_linked")?.as_deref() == Some("1"),
-            },
-            None => {
-                let known = store.count_uploaded_since(frontier)?;
-                let last = store.last_sync()?.map_or(now, |r| r.started_at);
-                let rate = known as f64 / (last - frontier).max(3600) as f64;
-                Cursor {
-                    page: older::initial_page(known, rate, now - last),
-                    linked: false,
-                }
-            }
-        };
-        (frontier, cursor)
-    };
-
-    let mut client = s.client.lock().await;
-    if client.is_none() {
-        *client = Some(config::client(&*s.store.lock().await, cfg)?);
     }
-    let client = client.as_mut().expect("client was just set");
-    let result = client
-        .fetch_html(&cfg.site.list_page(cursor.page), &cfg.creds)
-        .await;
-
-    let mut store = s.store.lock().await;
-    store.set("cookies", &client.cookie_header())?;
-    let budget = older::budget_after_use(store.get("older_budget")?.as_deref(), &today);
-    store.set("older_budget", &budget)?;
-    let page = parse_list_page(&result?);
-    if page.skipped > page.torrents.len() {
-        return Err(ApiError(
-            StatusCode::BAD_GATEWAY,
-            "tracker page layout not recognised".into(),
-        ));
+    let mut source = SharedTracker::new(&s.client, cfg, tracker::Site::list_page);
+    let result = older::load_one(&mut store, &mut source, now).await;
+    if let Some(c) = s.client.lock().await.as_ref() {
+        store.set("cookies", &c.cookie_header())?;
     }
-    let Some(step) = older::step(cursor, &page, frontier) else {
-        return Err(ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!("tracker page {} was empty", cursor.page),
-        ));
-    };
-    let added = store.upsert_torrents(&page.torrents, now)?;
-    store.set("older_frontier", &step.frontier.to_string())?;
-    store.set("older_cursor", &step.next.page.to_string())?;
-    store.set("older_linked", if step.next.linked { "1" } else { "0" })?;
-    Ok(Json(json!({
-        "status": "done",
-        "page": cursor.page,
-        "added": added,
-        "outcome": step.outcome.as_str(),
-        "frontier": step.frontier,
-        "budget_left": older::budget_left(Some(&budget), &today),
-    })))
+    let loaded = result?;
+    if let older::Loaded::Page { page, added, .. } = &loaded {
+        crate::activity::record(
+            &store,
+            now,
+            now,
+            "older",
+            1,
+            *added,
+            &format!("page {page}"),
+        )?;
+    }
+    Ok(Json(match loaded {
+        older::Loaded::NoBudget => json!({ "status": "budget", "budget_left": 0 }),
+        older::Loaded::Page {
+            page,
+            added,
+            outcome,
+            frontier,
+            budget_left,
+        } => json!({
+            "status": "done",
+            "page": page,
+            "added": added,
+            "outcome": outcome.as_str(),
+            "frontier": frontier,
+            "budget_left": budget_left,
+        }),
+    }))
 }
 
 /// Fetch a torrent's details page through the shared client (respects the request gap).
