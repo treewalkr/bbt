@@ -110,6 +110,11 @@ main.mixed .row[data-state=viewed] .title{color:var(--muted)}
 .num{text-align:right;font-size:13px}
 .num small{display:block;font-size:11px;color:var(--muted)}
 .num.hot{color:var(--got)}
+/* Counts not read from the tracker for a while: still shown, but quieter. */
+.num.stale,.tags .stale{color:var(--faint)}
+.sync .refresh{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;color:var(--faint)}
+.sync .refresh.paused{color:var(--muted)}
+.sync .refresh button{padding:2px 8px}
 .time{text-align:right;font-size:12px;color:var(--muted)}
 .colhead{position:sticky;top:0;z-index:3;display:grid;grid-template-columns:4px 24px 48px minmax(0,1fr) 78px 64px 56px;gap:0 12px;padding:6px 20px 6px 0;font-size:11px;color:var(--faint);background:var(--ink);border-bottom:1px solid var(--line)}
 .colhead span{text-align:right}

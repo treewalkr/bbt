@@ -68,6 +68,7 @@ async fn serve_cmd(args: &[String]) -> Result<()> {
     }
     let cfg = Config::from_env()?;
     let state = AppState::new(&cfg.db_path.clone(), Some(cfg))?;
+    tokio::spawn(bbt_server::refresh::run(state.clone()));
     let app = api::router(state);
     if let Some(ip) = host {
         let addr = SocketAddr::from((ip, port));

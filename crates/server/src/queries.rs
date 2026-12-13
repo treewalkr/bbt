@@ -3,7 +3,7 @@
 use crate::store::Store;
 use anyhow::Result;
 use rusqlite::types::ToSql;
-use rusqlite::{Row, params_from_iter};
+use rusqlite::{OptionalExtension, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -377,6 +377,28 @@ impl Store {
         Ok(previous)
     }
 
+    /// Upload time of the oldest New (unmarked, non-sticky) torrent uploaded at or after `t`.
+    pub fn oldest_new_since(&self, t: i64) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(t.uploaded_at) FROM torrents t LEFT JOIN marks m ON m.torrent_id = t.id
+             WHERE m.state IS NULL AND t.sticky = 0 AND t.uploaded_at >= ?1",
+            [t],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Where the first sync started reading back to: bbt has every upload since.
+    pub fn first_sync_cutoff(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT cutoff FROM sync_runs ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn summary(&self, from: Option<i64>) -> Result<Summary> {
         let from = from.unwrap_or(i64::MIN);
         let mut by_state: BTreeMap<String, u64> = BTreeMap::new();
@@ -542,8 +564,12 @@ mod tests {
     #[test]
     fn poster_falls_back_to_first_saved_image() {
         let s = store();
-        s.save_images(2, &["https://a/cover.jpg".into(), "https://a/2.jpg".into()], 9)
-            .unwrap();
+        s.save_images(
+            2,
+            &["https://a/cover.jpg".into(), "https://a/2.jpg".into()],
+            9,
+        )
+        .unwrap();
         s.save_images(3, &[], 9).unwrap();
         let rows = s.list_torrents(&Filter::default()).unwrap();
         let poster = |id| rows.iter().find(|r| r.id == id).unwrap().poster_url.clone();

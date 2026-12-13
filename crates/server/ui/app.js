@@ -191,6 +191,7 @@ function listQuery() {
 }
 async function load() {
   const seq = ++S.loadSeq;
+  lastLoad = Date.now();
   try {
     const [sum, list] = await Promise.all([api("GET", `/api/summary?from=${cutoff()}`), api("GET", `/api/torrents?${listQuery()}`)]);
     if (seq !== S.loadSeq) return;
@@ -242,6 +243,12 @@ const stateAttr = it => ({viewed:"viewed", view_later:"watch", download_later:"g
 // One number column, and it follows the sort: seeders by default, else what you sorted by.
 const STATS = {seed:["Seeds", "seeders"], leech:["Leech", "leechers"], snatch:["Snatched", "snatched"]};
 const stat = () => S.view === "top" ? STATS.seed : STATS[S.sort] ?? STATS.seed;
+// Counts older than this are dimmed: background refreshing keeps New and Top newer.
+const STALE_S = 5 * 3600;
+let lastLoad = 0; // when the list was last loaded, for the reload every few minutes
+const stale = it => it.stats_at && nowSec() - it.stats_at > STALE_S;
+const staleCls = it => stale(it) ? " stale" : "";
+const staleTip = it => stale(it) ? ` title="Counts from ${fmtAgo(it.stats_at)}"` : "";
 function rowHTML(it, byDay) {
   const [, key] = stat();
   return `<div class="row${S.focus === it.id ? " focus" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option" aria-selected="${S.focus === it.id}">
@@ -249,13 +256,13 @@ function rowHTML(it, byDay) {
   ${poster(it)}
   <div class="meta"><div class="title" title="${esc(it.title)}">${esc(clean(it.title))}</div><div class="tags">${tags(it)}</div></div>
   <div class="num">${fmtSize(it.size_bytes)}<small>${it.files} file${it.files === 1 ? "" : "s"}</small></div>
-  <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}">${it[key]}</div>
+  <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}${staleCls(it)}"${staleTip(it)}>${it[key]}</div>
   <div class="time c-time">${byDay ? fmtTime(it.uploaded_at) : fmtAgo(it.uploaded_at)}</div></div>`;
 }
 function cardHTML(it) {
   return `<div class="card${S.focus === it.id ? " focus" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option">
   ${poster(it)}<i class="flag"></i><label class="selbox"><input class="sel" type="checkbox" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
-  <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span>${it.seeders} seeding</span></div></div>`;
+  <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${it.seeders} seeding</span></div></div>`;
 }
 let shown = [];
 function render() {
@@ -345,7 +352,27 @@ function renderSyncText() {
   $("#sLast").textContent = !ls ? "Never" : syncFailed(ls) ? `${fmtWhen(ls.finished_at)}: ${stopText(ls.stop_reason)}`
     : `${fmtWhen(ls.finished_at)}: ${plural(ls.pages, "page")}, ${ls.new_count} new, ${stopText(ls.stop_reason)}`;
   renderSyncBtn();
+  renderRefreshText();
 }
+// What background refreshing is doing, under the sync button.
+function renderRefreshText() {
+  const r = S.summary?.refresh, el = $("#refreshText");
+  el.hidden = !r?.enabled;
+  if (!r?.enabled) return;
+  const p = r.pass, paused = !!r.paused;
+  el.classList.toggle("paused", paused);
+  el.innerHTML = paused
+    ? `<span>Counts stopped refreshing. ${esc(plainError(r.paused.reason))}</span><button type="button" data-act="resume">Resume</button>`
+    : r.quiet_until ? `<span>Counts refresh again at ${fmtTime(r.quiet_until)}, after quiet hours.</span>`
+    : p && !p.finished_at ? `<span>Refreshing counts: page ${p.next_page + 1} of about ${p.max_pages}.</span>`
+    : p ? `<span>Counts refreshed ${fmtWhen(p.finished_at)}. Next at ${fmtTime(r.next_pass_at)}.</span>`
+    : `<span>Counts refresh in the background.</span>`;
+}
+$("#refreshText").addEventListener("click", async e => {
+  if (!e.target.closest("[data-act=resume]")) return;
+  try { S.summary.refresh = await api("POST", "/api/refresh/resume"); renderRefreshText(); }
+  catch (err) { toast(`Couldn't resume. ${err.message}`, false); }
+});
 // bbt waits 10 minutes between syncs; the button counts down instead of failing.
 let syncTick;
 async function checkSyncWait() {
@@ -1167,6 +1194,17 @@ async function doSync() {
   text.textContent = msg;
   checkSyncWait();
 }
+// Background refreshing changes counts on the server: pick them up every few minutes
+// while bbt is on screen. Swipe keeps its own queue, so there only the status updates.
+const RELOAD_MS = 5 * 60 * 1000;
+function reloadIfDue() {
+  if (document.visibilityState !== "visible" || S.syncing || Date.now() - lastLoad < RELOAD_MS) return;
+  lastLoad = Date.now();
+  if (SW.open || document.activeElement?.matches("input, textarea, select")) refreshSummary();
+  else loadKeepingPlace();
+}
+setInterval(reloadIfDue, 30 * 1000);
+document.addEventListener("visibilitychange", reloadIfDue);
 async function maybeSyncOnOpen() {
   if (localStorage.getItem("bbt_sync_on_open") !== "1") return; // off unless turned on
   try {

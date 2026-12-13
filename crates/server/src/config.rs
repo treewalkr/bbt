@@ -21,6 +21,8 @@ pub struct Config {
     pub device_id: Option<String>,
     /// `BBT_IMAGE_CACHE_MB`: room for saved posters and screenshots (default 2048).
     pub image_cache_mb: u64,
+    /// Background refreshing of list counts (see `refresh`).
+    pub refresh: crate::refresh::Settings,
 }
 
 impl Config {
@@ -38,6 +40,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(DEFAULT_IMAGE_CACHE_MB),
+            refresh: crate::refresh::Settings::from_env(),
         })
     }
 }

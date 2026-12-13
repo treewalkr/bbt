@@ -5,6 +5,7 @@ use crate::hosts;
 use crate::images::ImageCache;
 use crate::older::{self, Cursor};
 use crate::queries::{Filter, Mark, Sort, View};
+use crate::refresh;
 use crate::store::Store;
 use crate::sync::{self, HARD_MAX_PAGES, Outcome};
 use crate::top;
@@ -21,14 +22,14 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub struct AppState {
-    db_path: String,
-    store: Mutex<Store>,
+    pub(crate) db_path: String,
+    pub(crate) store: Mutex<Store>,
     /// Held for the whole duration of a sync so two can never overlap.
-    sync_lock: Mutex<()>,
+    pub(crate) sync_lock: Mutex<()>,
     /// `None` disables all tracker access (tests).
-    config: Option<Config>,
+    pub(crate) config: Option<Config>,
     /// One client for sync, details and downloads, so the request gap applies to all.
-    client: Mutex<Option<Client>>,
+    pub(crate) client: Mutex<Option<Client>>,
     /// Posters and screenshots, saved next to the database.
     images: Arc<ImageCache>,
 }
@@ -79,6 +80,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sync", get(sync_status).post(run_sync))
         .route("/api/older", post(load_older))
         .route("/api/top", post(refresh_top))
+        .route("/api/refresh/resume", post(resume_refresh))
         .route("/api/torrents/{id}/details", get(details))
         .route("/api/torrents/{id}/download", get(download))
         .route("/api/torrents/{id}/refresh", post(refresh))
@@ -190,6 +192,11 @@ async fn summary(
         "last_sync": store.last_sync()?,
         "last_visit": store.get("last_visit")?.and_then(|v| v.parse::<i64>().ok()),
         "coverage_from": coverage_from(&store)?,
+        "refresh": refresh::status(
+            &store,
+            &s.config.as_ref().map_or(refresh::Settings::off(), |c| c.refresh),
+            chrono::Utc::now().timestamp(),
+        )?,
         "top": {
             "count": store.count_top_seeded()?,
             "fetched_at": store.get(top::FETCHED_KEY)?.and_then(|v| v.parse::<i64>().ok()),
@@ -447,10 +454,7 @@ async fn run_sync(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
         }
         client.as_ref().expect("client was just set").requests()
     };
-    let mut source = SharedTracker {
-        client: &s.client,
-        cfg,
-    };
+    let mut source = SharedTracker::new(&s.client, cfg, tracker::Site::list_page);
     let now = chrono::Utc::now().timestamp();
     let outcome = sync::run(&mut store, &mut source, HARD_MAX_PAGES, now).await;
     let requests = {
@@ -479,9 +483,21 @@ async fn run_sync(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
 /// List pages read through the shared client, locked for one page at a time rather
 /// than for the whole sync: a download or details read waits for a page, not for the
 /// sync. The client's request gap still spaces every tracker request the same.
-struct SharedTracker<'a> {
+pub(crate) struct SharedTracker<'a> {
     client: &'a Mutex<Option<Client>>,
     cfg: &'a Config,
+    /// Which list: `Site::list_page` or `Site::top_seeded_page`.
+    page: fn(&tracker::Site, u32) -> String,
+}
+
+impl<'a> SharedTracker<'a> {
+    pub(crate) fn new(
+        client: &'a Mutex<Option<Client>>,
+        cfg: &'a Config,
+        page: fn(&tracker::Site, u32) -> String,
+    ) -> Self {
+        Self { client, cfg, page }
+    }
 }
 
 impl sync::PageSource for SharedTracker<'_> {
@@ -489,7 +505,7 @@ impl sync::PageSource for SharedTracker<'_> {
         let mut client = self.client.lock().await;
         let client = client.as_mut().expect("client created before the sync");
         let html = client
-            .fetch_html(&self.cfg.site.list_page(n), &self.cfg.creds)
+            .fetch_html(&(self.page)(&self.cfg.site, n), &self.cfg.creds)
             .await?;
         Ok(parse_list_page(&html))
     }
@@ -532,6 +548,21 @@ async fn refresh_top(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
             "count": count,
         }),
     }))
+}
+
+/// Start background refreshing again after it stopped on something odd.
+async fn resume_refresh(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    let store = s.store.lock().await;
+    refresh::resume(&store)?;
+    let set = s
+        .config
+        .as_ref()
+        .map_or(refresh::Settings::off(), |c| c.refresh);
+    Ok(Json(refresh::status(
+        &store,
+        &set,
+        chrono::Utc::now().timestamp(),
+    )?))
 }
 
 /// Oldest upload time reached without gaps: the stored older-page boundary, or the

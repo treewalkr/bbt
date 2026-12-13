@@ -38,7 +38,7 @@ To change a key, press `?` and click it; Reset to defaults puts them all back.
 Screenshots for the card you are on and the next 2 load through the usual 3-second tracker pacing, one card at a time; change how many cards load ahead (0–5) in Settings.
 Screenshots come from the description and from links in the ScreenShot row and the description's text links: for a link to an image host's page, bbt reads the picture the page names for link previews (`og:image`) and skips the page's banners and ads. Only public hosts are read, never the tracker or your own network.
 
-Seeding, leeching and snatched counts come from the last sync that saw the torrent on a list page, so older torrents' counts go stale.
+Seeding, leeching and snatched counts come from the last list page that showed the torrent. Background refreshing (below) keeps New and Most seeded within about 4 hours; counts older than 5 hours are dimmed, with their age on hover.
 The first time a torrent's details load, its counts are updated from that page at no extra cost. **Refresh** next to Counts updated reads the page again: one tracker request, at most once a minute per torrent.
 
 The same release is often uploaded twice under different titles. bbt reads the release code (like `MIDA-859`) from each title: a tag such as **Other upload viewed** marks the second one, and details list the other uploads with a link to see them all together.
@@ -65,6 +65,16 @@ marking one takes it off the list.
 To go further back, open **Everything**, pick a **From** date and scroll to the end:
 each load reads exactly one older tracker page, up to 40 pages a day, and stops at
 the From date.
+
+## Background refreshing
+
+While the server runs, it keeps counts fresh a list page (50 torrents) at a time, never one torrent at a time:
+
+- every 15 minutes, a sync like **Sync now**, so new uploads arrive on their own
+- every 4 hours, the 3 pages of **Most seeded**
+- every 4 hours, a pass over the newest pages back to the oldest unmarked torrent (about 185 pages today), spread over about 3 hours
+
+At most 2 requests a minute (`BBT_REFRESH_PER_MIN`, 1 to 5), nothing from 02:00 to 08:00 (`BBT_QUIET_HOURS`), and a pass never reads past the range bbt already has every upload of. A captcha, a login problem, unread mail or any page bbt doesn't recognise stops it until you press **Resume** under the sync button; a network error only waits 5 minutes. `BBT_REFRESH=off` turns it off.
 
 `cargo run -p bbt-server -- sync [--max-pages N]` runs one sync from the terminal.
 

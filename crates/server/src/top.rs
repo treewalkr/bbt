@@ -63,6 +63,11 @@ pub async fn refresh(store: &mut Store, source: &mut impl PageSource, now: i64) 
             anyhow::bail!("tracker page layout not recognised");
         }
         if page.torrents.is_empty() {
+            // The most seeded list is never empty: an empty first page is something
+            // else (a notice, say), and must not wipe the stored list.
+            if n == 0 {
+                anyhow::bail!("tracker page was empty");
+            }
             break;
         }
         store.upsert_torrents(&page.torrents, now)?;
@@ -187,6 +192,10 @@ mod tests {
         let later = refresh(&mut store, &mut short, NOW + 600).await.unwrap();
         assert_eq!(short.fetched, vec![0, 1]); // stops at the empty page
         assert_eq!(later, Outcome::Done { pages: 2, count: 2 });
+        assert_eq!(top_ids(&store), [1, 2]);
+
+        let empty = refresh(&mut store, &mut Fake::new(0), NOW + 1200).await;
+        assert!(empty.is_err(), "an empty first page is not an empty list");
         assert_eq!(top_ids(&store), [1, 2]);
     }
 
