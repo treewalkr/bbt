@@ -6,6 +6,7 @@ pub mod hosts;
 pub mod images;
 pub mod older;
 pub mod queries;
+pub mod rank;
 pub mod refresh;
 pub mod store;
 pub mod sync;
