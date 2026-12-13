@@ -24,3 +24,6 @@ last-unexpected-page.html
 
 # Docker volume (database)
 /data/
+
+# Impeccable design tool: local state
+.impeccable/
