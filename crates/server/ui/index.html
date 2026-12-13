@@ -60,7 +60,7 @@
   <label class="field">Sort
     <select id="sort"><option value="new">Newest</option><option value="seed">Most seeders</option><option value="snatch">Most snatched</option><option value="leech">Most leechers</option><option value="size">Largest</option><option value="rating">Highest rated</option><optgroup label="Ranked" id="sortRanked"></optgroup></select>
   </label>
-  <div class="seg" role="group" aria-label="Layout"><button id="vList" aria-pressed="true">List</button><button id="vGrid" aria-pressed="false">Posters</button><button id="vSwipe" aria-pressed="false">Swipe</button></div>
+  <div class="seg" role="group" aria-label="Layout"><button id="vList" aria-pressed="true">List</button><button id="vGrid" aria-pressed="false">Posters</button><button id="vSwipe" aria-pressed="false">Swipe</button><button id="vReview" aria-pressed="false">Review</button></div>
   </div>
   <div class="tg" role="group" aria-label="Privacy">
   <label class="toggle" title="Hold Option to see posters"><input type="checkbox" id="blurT" checked> Blur posters</label>
@@ -100,6 +100,63 @@
   <div class="sr" id="swAnnounce" aria-live="polite"></div>
 </div>
 
+<!-- Image review: one image at a time, Keep or Skip. Nothing is marked until Apply. -->
+<section class="review" id="review" hidden role="dialog" aria-modal="true" aria-label="Image review" tabindex="-1">
+  <header class="ir-top">
+    <h2>Image review</h2><span class="ir-count" id="irCount"></span><div class="ir-prog" aria-hidden="true"><i id="irProg"></i></div>
+    <button type="button" class="ir-tog" id="irBlur" aria-pressed="true">Blur</button>
+    <button type="button" class="lb-btn" data-ir="close" aria-label="Leave image review (Esc)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </header>
+  <div class="ir-qbar" id="irQbar">
+    <div class="ir-qctl">
+      <span class="ir-lab">Review</span>
+      <div class="ir-chips" id="irSrc" role="group" aria-label="Which torrents"></div>
+      <label class="ir-lab">From <select id="irSince"><option value="all">Any time</option><option value="today">Today</option><option value="3d" selected>Last 3 days</option><option value="7d">Last 7 days</option></select></label>
+      <label class="ir-lab">Order <select id="irOrder"><option value="new">Newest</option><option value="seed">Most seeded</option><option value="few">Fewest images</option><option value="code">Grouped by code</option></select></label>
+    </div>
+    <div class="ir-qsum"><span id="irQtext" aria-live="polite"></span><button type="button" class="ir-ghost ir-qbtn" id="irQbtn" aria-expanded="false" aria-controls="irQbar">Queue</button></div>
+  </div>
+  <div class="ir-main" id="irMain">
+    <div class="ir-head" id="irHead"></div>
+    <div class="ir-stage" id="irStage"><div class="ir-frame" id="irFrame"></div></div>
+    <div class="ir-acts" id="irActs">
+      <button type="button" class="ir-big s" data-ir="skip"><kbd>←</kbd> Skip</button>
+      <div class="ir-mid">
+        <button type="button" data-ir="undo">Undo <kbd></kbd></button>
+        <button type="button" data-ir="reveal">Show <kbd></kbd></button>
+        <button type="button" data-ir="prev" aria-label="Previous image"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+        <button type="button" data-ir="next" aria-label="Next image"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+        <button type="button" data-ir="full" aria-label="Full size"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-6 6M4 20l6-6"/></svg></button>
+      </div>
+      <button type="button" class="ir-big k" data-ir="keep"><kbd>→</kbd> Keep</button>
+    </div>
+    <p class="ir-hint" id="irHint"></p>
+    <div class="sr" id="irAnnounce" aria-live="polite"></div>
+  </div>
+  <aside class="ir-led" id="irLed" aria-label="Tally">
+    <div class="ir-lhead"><h3>Tally</h3><span id="irLCount"></span></div>
+    <div class="ir-llist" id="irList"></div>
+    <div class="ir-lfoot" id="irFoot">
+      <div class="ir-tally" id="irTally"></div>
+      <label class="ir-rule"><input type="checkbox" id="irFirstKeep" checked><span>Decided at its first <b>Keep</b>: the torrent's other images are skipped.</span></label>
+      <button type="button" class="ir-apply" id="irApply" data-ir="summary" disabled>Apply marks</button>
+      <div class="ir-row3"><button type="button" class="ir-ghost ir-listbtn" id="irListBtn" data-ir="list" aria-expanded="false" aria-controls="irLed">List</button></div>
+    </div>
+  </aside>
+</section>
+
+<dialog id="irSummary" aria-labelledby="irSumTitle">
+  <h3 id="irSumTitle">Apply these marks?</h3>
+  <div id="irSumBody"></div>
+  <form method="dialog" class="foot"><button value="back">Keep reviewing</button><button value="apply" class="ir-primary" id="irSumApply">Apply marks</button></form>
+</dialog>
+
+<dialog id="irLeave" aria-labelledby="irLeaveTitle">
+  <h3 id="irLeaveTitle">Leave image review?</h3>
+  <p id="irLeaveMsg"></p>
+  <form method="dialog" class="foot"><button value="stay" class="ir-primary">Keep reviewing</button><button value="leave">Leave without marking</button></form>
+</dialog>
+
 <div class="toast" id="toast" role="status"><span id="toastMsg"></span><button id="undoBtn">Undo</button></div>
 
 <dialog id="help">
@@ -107,7 +164,7 @@
     <h3>Using bbt by touch</h3>
     <div class="gestures">
       <section><h4>Sort the list</h4><ul>
-        <li>Tap a torrent to pick it. Tap it again for details and screenshots.</li>
+        <li>Tap a torrent to pick it and see its details and screenshots.</li>
         <li>The four buttons at the bottom sort the picked torrent and move to the next one.</li>
         <li><b>Mark N viewed</b> on a day sorts the whole day. Above 20 it asks you to tap Confirm.</li>
         <li>Made a mistake? Tap <b>Undo</b> in the message at the bottom. Each tap goes one change further back.</li>
@@ -120,6 +177,12 @@
       <section><h4>Screenshots and privacy</h4><ul>
         <li>Pinch to zoom a screenshot, drag to move it.</li>
         <li>Posters and screenshots start blurred. Tap <b>Show</b> to see one; <b>View</b> turns blur on or off.</li>
+      </ul></section>
+      <section><h4>Image review</h4><ul>
+        <li>Open it from <b>View</b>, then <b>Review</b>. One image at a time: drag it left to skip, right to keep. <b>Skip</b> and <b>Keep</b> do the same.</li>
+        <li>Tap the sides to step through a torrent's images without deciding. Tap a blurred picture to see it.</li>
+        <li>One kept image sends a torrent to Download later; every image skipped sends it to Viewed.</li>
+        <li>Nothing is marked until you tap <b>Apply marks</b>. <b>List</b> shows the tally; tap a torrent there to jump to it.</li>
       </ul></section>
     </div>
   </div>
@@ -170,6 +233,16 @@
       <kbd>Space</kbd><span>Next screenshot (or tap the right side)</span>
       <kbd>Enter</kbd><span>Screenshot at full size</span>
       <button type="button" class="kb" data-k="site"></button><span>Open the card on the tracker</span>
+    </div></section>
+    <section><h4>Image review</h4><div class="keys">
+      <button type="button" class="kb" data-k="review"></button><span>Start or leave image review</span>
+      <kbd>←</kbd><span>Skip the image</span>
+      <kbd>→</kbd><span>Keep the image (or Space)</span>
+      <kbd>↑</kbd><span>Look at the previous or next image (↓)</span>
+      <button type="button" class="kb" data-k="undo"></button><span>Undo the last keep or skip</span>
+      <button type="button" class="kb" data-k="lbReveal"></button><span>Show a blurred image</span>
+      <kbd>Enter</kbd><span>Image at full size</span>
+      <kbd>Esc</kbd><span>Leave image review (asks first)</span>
     </div></section>
   </div>
   <p class="kbnote">Enter, Esc, Space, the arrows and Option are fixed. Open this list with <button type="button" class="kb" data-k="help"></button></p>

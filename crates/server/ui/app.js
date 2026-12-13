@@ -21,7 +21,7 @@ const MARKS = {
 const KEY_DEFAULTS = {
   next:"j", prev:"k", open:"l", site:"o", search:"/",
   viewed:"1", view_later:"2", download_later:"3", downloaded:"4", unmark:"0", bulk:"!", undo:"u",
-  rate:"r", select:"x", blur:"b", titles:"t", help:"?", swipe:"s",
+  rate:"r", select:"x", blur:"b", titles:"t", help:"?", swipe:"s", review:"i",
   lbPrev:"h", lbNext:"l", lbReveal:"v", lbFull:"f",
 };
 // The viewer has its own keys, so a key can mean one thing there and another in the list.
@@ -342,7 +342,7 @@ function renderTarget() {
   const what = S.sel.size ? `${S.sel.size} selected` : it ? esc(code(it)) : "—";
   t.classList.toggle("rating", !!rateArmed);
   t.innerHTML = rateArmed ? `${S.sel.size ? `Rate ${S.sel.size} selected` : "Rate it"}<b>1–5, or 0 to clear</b>` : blind() && flat.length ? `Applies to<b>Tap a torrent first</b>`
-    : `Applies to<b>${what}</b>${touch() && it && !S.sel.size ? `<small>Tap it again for details</small>` : ""}`;
+    : `Applies to<b>${what}</b>`;
   main.classList.toggle("blind", blind());
 }
 const syncFailed = ls => /^error/.test(ls?.stop_reason ?? "");
@@ -547,6 +547,7 @@ function detailsChanged(id) {
   if (S.drawer === id) renderDrawer();
   if (SW.open && SW.cur === id) renderSwMedia();
   else if (SW.open) swPrefetch();
+  if (IR.open) irDetailsChanged(id);
 }
 function closeDrawer() {
   const inside = $("#drawer").contains(document.activeElement);
@@ -750,7 +751,7 @@ function hideToast() { clearTimeout(toastT); $("#toast").classList.remove("show"
 // The toast sits just above whatever controls are at the bottom, so it never covers them.
 function placeToast() {
   const sheet = $("#drawer").classList.contains("open") && matchMedia("(max-width:760px)").matches ? $("#drawer .states") : null;
-  const anchor = SW.open ? $("#swActs") : sheet ?? $(".bar-wrap");
+  const anchor = SW.open ? $("#swActs") : IR.open ? (matchMedia("(max-width:760px)").matches ? $("#irFoot") : $("#irActs")) : sheet ?? $(".bar-wrap");
   const top = anchor?.getBoundingClientRect().top;
   $("#toast").style.bottom = top > 0 ? `${Math.round(innerHeight - top + 10)}px` : "";
 }
@@ -805,6 +806,7 @@ async function undoOne() {
   catch (e) { toast(`Undo failed. ${e.message}`, false); }
   S.focus = prev[0].id; historyCache.clear();
   await load(); scrollFocus();
+  if (IR.open) await irRequeue({keep:true, undone: prev.map(p => p.id)}); // they are waiting in the queue again
   const left = S.undos.length;
   toast(left ? `Change undone. ${plural(left, "more change")} to undo` : "Change undone. Nothing left to undo", left > 0);
 }
@@ -873,6 +875,38 @@ const SW = {open:false, order:[], pending:new Set(), cur:null, photo:0, revealed
 const SW_DIR = {viewed:[-1, 0], view_later:[0, -1], download_later:[1, 0], downloaded:[0, 1]};
 const SW_STAMP = {viewed:"Pass", view_later:"Later", download_later:"Keep"};
 const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+/* ===== image review =====
+   One image at a time: Keep or Skip. A torrent's images are its poster, then its screenshots
+   (swSlides). One kept image sends the torrent to Download later; every image skipped sends it
+   to Viewed. Nothing is marked until Apply posts one batch per mark, so each batch is one entry
+   in the usual undo list. The queue is what the bar picks from bbt's own lists: no tracker read. */
+const IR = {
+  open:false, Q:[], byId:new Map(), slides:new Map(), ti:0, ii:0,
+  // "id:i" -> keep | skip; "id:*" -> one image of the torrent was kept under the first-Keep rule
+  D:new Map(), undo:[], done:new Set(), marked:0, // marked: torrents this session sent to the server
+  src:new Set(["new"]), since:"3d", order:"new", n:{},
+  firstKeep:localStorage.getItem("bbt_ir_first_keep") !== "0",
+  loading:true, error:null, finished:false, busy:false, drag:false, pending:false, applying:false,
+  // held: staying on a torrent because its screenshots may still turn up
+  revealed:false, held:false, fetchFor:null, fetchT:null, verT:null, sumT:null,
+  dirty:new Set(), dirtyT:0, sumSoonT:0, run:0, warmRun:0, warmTotal:0, warmDone:0, undoBase:0, lastShot:null, said:"",
+};
+const IR_SRC = [["new","New","var(--new)"], ["view_later","View later","var(--watch)"], ["download_later","Download later","var(--get)"], ["top","Most seeded (30+)", "var(--top)"]];
+// Days back from the start of today, counted as the From menu counts them.
+const IR_SINCE = {all:null, today:0, "3d":2, "7d":6};
+const IR_SEEDS = 30, IR_LINE = 110; // what counts as most seeded; the drag that decides
+// Most seeded offers torrents not yet passed on or downloaded, whatever list they wait in.
+const IR_INBOX = new Set([null, "view_later", "download_later"]);
+const IR_V = {download_later:["Download later", "var(--get)"], viewed:["Viewed", "var(--viewed)"]};
+const IR_OPEN = ["Open", "var(--faint)"], IR_NONE = ["No images", "var(--faint)"];
+// Known image count for "Fewest images": torrents whose screenshots aren't looked up yet go last.
+const irCount = it => (detailsCache.has(it.id) ? 0 : 1000) + swSlides(it).length;
+const IR_SORT = {
+  new: (a, b) => b.uploaded_at - a.uploaded_at || a.id - b.id,
+  seed: (a, b) => b.seeders - a.seeders || b.uploaded_at - a.uploaded_at,
+  few: (a, b) => irCount(a) - irCount(b) || b.uploaded_at - a.uploaded_at,
+  code: (a, b) => (a.release ?? code(a)).localeCompare(b.release ?? code(b), undefined, {numeric:true}) || a.uploaded_at - b.uploaded_at,
+};
 function swPile() {
   const byId = new Map(S.items.map(i => [i.id, i]));
   return SW.order.map(id => byId.get(id)).filter(it => it && !it.mark && !SW.pending.has(it.id));
@@ -895,10 +929,18 @@ function swCardHTML(it, under) {
 // the current card's) and every screenshot (image hosts, not the tracker).
 const swBuffer = () => Math.max(0, Math.min(5, +(localStorage.getItem("bbt_sw_buffer") ?? 2) || 0));
 const preloaded = new Set();
-function preload(url) { if (url && !preloaded.has(url)) { preloaded.add(url); new Image().src = pic(url); } }
+const ratios = new Map(); // image address -> width / height, once the browser has the picture
+function preload(url) {
+  if (!url || preloaded.has(url)) return;
+  preloaded.add(url);
+  const im = new Image();
+  im.onload = () => { if (im.naturalWidth) ratios.set(url, im.naturalWidth / im.naturalHeight); };
+  im.src = pic(url);
+}
 function swPrefetch() {
-  if (!SW.open) return;
-  const ahead = swPile().slice(0, 1 + swBuffer());
+  // Either mode: the torrent on screen first, then the next few (irAhead in image review).
+  const ahead = SW.open ? swPile().slice(0, 1 + swBuffer()) : IR.open ? irAhead() : null;
+  if (!ahead) return;
   for (const it of ahead.slice(1)) { swSlides(it).forEach(preload); peekDetails(it.id); }
   const now = detailsCache.get(ahead[0]?.id);
   if (SW.pf || SW.pfStop || !now || now.error) return; // the card on screen goes first, and an error stops it
@@ -1084,6 +1126,678 @@ $("#swDeck").addEventListener("pointerdown", e => {
   card.addEventListener("pointermove", move); card.addEventListener("pointerup", done); card.addEventListener("pointercancel", done);
 });
 
+/* ===== image review: one image at a time ===== */
+const irCur = () => IR.Q[IR.ti];
+// A torrent's images, remembered until its screenshots change (irDetailsChanged drops the entry).
+function irSlides(ti) {
+  const it = IR.Q[ti];
+  let s = IR.slides.get(it.id);
+  if (!s) IR.slides.set(it.id, s = swSlides(it));
+  return s;
+}
+const irImgKey = (ti, i) => IR.Q[ti].id + ":" + i;
+const irAuto = ti => IR.Q[ti].id + ":*";
+const irHasKeep = ti => irSlides(ti).some((_, i) => IR.D.get(irImgKey(ti, i)) === "keep");
+const irHasOpen = ti => irSlides(ti).some((_, i) => !irState(ti, i));
+// An image's decision: keep, skip, or auto (skipped because one image of the torrent was kept
+// under the first-Keep rule). Auto is worked out, not stored, so screenshots that arrive later
+// are covered too, and one undo takes the keep and its skips back together.
+const irState = (ti, i) => IR.D.get(irImgKey(ti, i)) ?? (IR.D.get(irAuto(ti)) && irHasKeep(ti) ? "auto" : null);
+// "images": something to show. "none": looked up, nothing to show. "wait": no poster, and its
+// screenshots aren't looked up yet.
+function irKind(ti) { return irSlides(ti).length ? "images" : detailsCache.has(IR.Q[ti].id) ? "none" : "wait"; }
+// download_later once an image is kept; viewed once every image is skipped and no more can turn up.
+function irVerdict(ti) {
+  if (irHasKeep(ti)) return "download_later";
+  if (!detailsCache.has(IR.Q[ti].id)) return null;
+  const s = irSlides(ti);
+  return s.length && s.every((_, i) => irState(ti, i)) ? "viewed" : null;
+}
+// The image at or after (ti, ii), going in direction d, that can be shown and (with `open`) still
+// waits for a decision. Torrents without images are passed. With `wait`, a torrent whose
+// screenshots may still turn up is a stop: ["wait", ti].
+function irSeek(ti, ii, d, {open = false, wait = false} = {}) {
+  const n = IR.Q.length;
+  if (!n) return null;
+  for (let s = 0; s <= n; s++) {
+    const t = ((ti + d * s) % n + n) % n, id = IR.Q[t].id, kind = irKind(t);
+    if (kind !== "images") { if (wait && kind === "wait") return ["wait", t]; continue; }
+    const m = irSlides(t).length, to = s === n ? ii : d > 0 ? m : -1;
+    for (let i = s === 0 ? ii : d > 0 ? 0 : m - 1; i < m && i >= 0 && i !== to; i += d) if (!open || !irState(t, i)) return [t, i];
+    if (open && wait && !detailsCache.has(id) && !IR.D.get(id + ":*") && !irHasOpen(t)) return ["wait", t];
+  }
+  return null;
+}
+// Where the position goes: a new torrent forgets the reveal and any pending read of the last one.
+function irPlace(ti, ii) {
+  if (ti !== IR.ti) {
+    IR.revealed = false; IR.held = false;
+    if (IR.fetchFor != null) { IR.fetchFor = null; clearTimeout(IR.fetchT); }
+  }
+  IR.ti = ti; IR.ii = ii;
+}
+// After a decision: on to the next image waiting for one, round the queue if need be. A torrent
+// whose screenshots are still coming holds the review here until they have.
+function irAdvance() {
+  const ti = IR.ti;
+  if (!IR.Q.length) return irFinish();
+  const nx = irSeek(ti, IR.ii, 1, {open:true, wait:true});
+  if (!nx) { IR.ii = Math.min(IR.ii, Math.max(0, irSlides(ti).length - 1)); return irFinish(); }
+  IR.finished = false;
+  if (nx[0] !== "wait" || nx[1] !== ti) irPlace(nx[0] === "wait" ? nx[1] : nx[0], nx[0] === "wait" ? 0 : nx[1]);
+  if (nx[0] === "wait") IR.held = true;
+  irRender();
+}
+// Everything in the queue is decided: the summary follows in a moment unless something else happens first.
+function irFinish() {
+  IR.finished = true; clearTimeout(IR.sumT);
+  irRender();
+  const c = irCounts();
+  if (c.dl + c.vw) IR.sumT = setTimeout(() => { if (IR.open && IR.finished && !document.querySelector("dialog[open]") && !viewerOpen()) irSummary(); }, 1000);
+}
+function irConclude(ti, before) {
+  const after = irVerdict(ti);
+  if (!before && after) irFlash(ti, after);
+}
+// A short overlay on the stage: the torrent's verdict, and how many of its images were kept.
+function irFlash(ti, v) {
+  const [label, color] = IR_V[v], s = irSlides(ti), kept = s.filter((_, i) => irState(ti, i) === "keep").length;
+  $("#irStage .ir-verdict")?.remove(); clearTimeout(IR.verT);
+  const el = document.createElement("div");
+  el.className = "ir-verdict"; el.style.setProperty("--c", color);
+  el.innerHTML = `<div><div class="disp">${label}</div><p>${esc(code(IR.Q[ti]))} · ${kept ? `${kept} of ${s.length} kept` : `nothing kept from ${s.length}`}</p></div>`;
+  $("#irStage").append(el);
+  IR.verT = setTimeout(() => el.remove(), 950);
+  $("#irAnnounce").textContent = `${code(IR.Q[ti])}: ${label}.`;
+}
+// Returns false when there was nothing to decide, so a dragged card can spring back.
+function irDecide(v) {
+  if (IR.busy || IR.drag) return false;
+  const ti = IR.ti, it = IR.Q[ti];
+  if (!it || irKind(ti) !== "images" || IR.ii >= irSlides(ti).length) return false;
+  const was = irState(ti, IR.ii);
+  if (was === v || (was === "auto" && v === "skip")) return false; // that is its decision already
+  clearTimeout(IR.sumT); IR.finished = false; IR.held = false;
+  const before = irVerdict(ti), k = irImgKey(ti, IR.ii), change = [[k, IR.D.get(k)]];
+  // The first-Keep rule is remembered per torrent, so it holds for screenshots still to come.
+  if (v === "keep" && IR.firstKeep && !IR.D.get(irAuto(ti))) { const a = irAuto(ti); change.push([a, IR.D.get(a)]); IR.D.set(a, true); }
+  IR.D.set(k, v);
+  IR.undo.push(change);
+  const run = IR.run, card = $("#irCard"), dx = v === "keep" ? 1 : -1;
+  const next = () => {
+    IR.busy = false;
+    if (run !== IR.run) return;
+    irConclude(ti, before);
+    irUpdateLi(ti);
+    irAdvance();
+  };
+  if (!card || reduced()) { next(); return true; }
+  // The card flies out the way it was decided, then the next one takes its place.
+  IR.busy = true;
+  card.style.transition = ""; void card.offsetWidth;
+  card.style.transform = `translateX(${dx * 120}%) rotate(${dx * 12}deg)`; card.style.opacity = "0";
+  const stamp = card.querySelector(dx > 0 ? ".ir-stamp.k" : ".ir-stamp.s"); if (stamp) stamp.style.opacity = 1;
+  setTimeout(next, 200);
+  return true;
+}
+// Look at the previous or next image, decided or not, without deciding anything.
+function irLook(d) {
+  if (IR.busy || IR.drag) return;
+  const nx = irSeek(IR.ti, IR.ii + d, d);
+  if (!nx) return;
+  clearTimeout(IR.sumT); IR.finished = false; IR.held = false;
+  irPlace(nx[0], nx[1]); irRender();
+}
+// The tally list: jump to a torrent, at its first image without a decision.
+function irJump(ti, ii = -1) {
+  clearTimeout(IR.sumT); IR.finished = false; IR.held = false;
+  const s = irSlides(ti), first = s.findIndex((_, i) => !irState(ti, i));
+  irPlace(ti, ii >= 0 && ii < s.length ? ii : Math.max(0, first));
+  irSheet(false); irRender();
+}
+function irUndo() {
+  if (IR.busy || IR.drag) return;
+  const u = IR.undo.pop();
+  // Nothing of this review left: marks applied from here undo the usual way, newest first.
+  if (!u) return S.undos.length > IR.undoBase ? undo() : toast("Nothing left to undo", false);
+  clearTimeout(IR.sumT); IR.finished = false; IR.held = false;
+  for (const [k, v] of u) v ? IR.D.set(k, v) : IR.D.delete(k);
+  const [id, i] = u[0][0].split(":"), ti = IR.byId.get(+id);
+  if (ti != null) { irPlace(ti, +i); irUpdateLi(ti); }
+  irRender();
+  toast(IR.undo.length ? `Undone. ${plural(IR.undo.length, "more decision")} to undo.` : "Undone. Nothing left to undo.", false);
+}
+function irReveal() {
+  if (IR.revealed) return;
+  IR.revealed = true;
+  $("#irCard")?.classList.add("revealed"); irRenderActs();
+}
+function irFull() {
+  const ti = IR.ti;
+  if (!irCur() || irKind(ti) !== "images") return;
+  openViewer(irSlides(ti), IR.ii);
+  if (IR.revealed || !document.body.classList.contains("blur")) revealShots(true);
+}
+// The next few torrents behind the one on screen, for swPrefetch.
+function irAhead() {
+  const n = IR.Q.length, out = [];
+  for (let s = 0; s < n && out.length < 1 + swBuffer(); s++) { const t = (IR.ti + s) % n; if (irKind(t) !== "none") out.push(IR.Q[t]); }
+  return out;
+}
+// Screenshots for the torrent on screen: saved ones at once; otherwise one tracker read, but only
+// once it's clear the torrent is stayed on (a torrent with nothing to show asks at once).
+function irWantDetails(it, now) {
+  const id = it.id;
+  if (detailsCache.has(id) || detailsBusy.has(id) || IR.fetchFor === id) return;
+  IR.fetchFor = id;
+  peekDetails(id).then(hit => {
+    if (IR.fetchFor !== id || hit || detailsBusy.has(id)) return;
+    clearTimeout(IR.fetchT);
+    IR.fetchT = setTimeout(() => {
+      IR.fetchFor = null;
+      if (IR.open && irCur()?.id === id && !detailsCache.has(id) && !detailsBusy.has(id)) fetchDetails(id);
+    }, now ? 0 : FOLLOW_MS);
+  });
+}
+function irDetailsChanged(id) {
+  IR.slides.delete(id);
+  if (!IR.open) return;
+  const ti = IR.ti;
+  if (irCur()?.id === id) {
+    if (IR.fetchFor === id) { IR.fetchFor = null; clearTimeout(IR.fetchT); }
+    if (!IR.busy && !IR.drag) {
+      const before = irHasKeep(ti) ? "download_later" : null, s = irSlides(ti), held = IR.held;
+      IR.held = false;
+      // No images to show, or held here for its screenshots, or decided as far as they go: carry on.
+      if (irKind(ti) === "none" || held || (irState(ti, IR.ii) && s.every((_, i) => irState(ti, i)))) { irConclude(ti, before); irAdvance(); }
+      else irRender();
+    } else IR.pending = true;
+  }
+  irDirty(id);
+  swPrefetch();
+}
+
+/* ---- the queue ---- */
+function irQuery(view, from, sort = "new") {
+  const p = new URLSearchParams({view, sort, limit: "5000"});
+  if (from != null && (view === "new" || view === "all")) p.set("from", from); // the marked lists keep everything
+  if (catsOn() && S.cats.size !== Object.keys(CATS).length) p.set("cats", [...S.cats].join(",") || "0");
+  if (S.q) p.set("q", S.q);
+  if (S.free) p.set("free", "true");
+  if (S.sticky) p.set("sticky", "true");
+  return p;
+}
+// One read per selected source, plus Everything by seeders for Most seeded.
+async function irFetch() {
+  const from = IR_SINCE[IR.since] == null ? null : startOfDayIct(nowSec()) - IR_SINCE[IR.since] * DAY;
+  const views = [...IR.src].filter(s => s !== "top"), top = IR.src.has("top");
+  const jobs = views.map(s => api("GET", `/api/torrents?${irQuery(s, from)}`));
+  if (top) jobs.push(api("GET", `/api/torrents?${irQuery("all", from, "seed")}`));
+  const lists = await Promise.all(jobs);
+  const byId = new Map(), n = {}, inRange = it => from == null || it.uploaded_at >= from;
+  views.forEach((s, j) => {
+    n[s] = 0;
+    for (const it of lists[j].torrents) if (inRange(it) && !IR.done.has(it.id)) { n[s]++; if (!byId.has(it.id)) byId.set(it.id, it); }
+  });
+  if (top) {
+    n.top = 0;
+    for (const it of lists[views.length].torrents) if (inRange(it) && !IR.done.has(it.id) && it.seeders >= IR_SEEDS && IR_INBOX.has(it.mark ?? null)) { n.top++; if (!byId.has(it.id)) byId.set(it.id, it); }
+  }
+  return {items: [...byId.values()], n};
+}
+// Build the queue again: on a change in the bar (from the top), or after marks changed underneath
+// (keep the place). Decisions belong to torrents, so they survive with the torrents that stay in.
+async function irRequeue({keep = false, undone = []} = {}) {
+  for (const id of undone) IR.done.delete(id); // undone marks put them back in the queue
+  const run = ++IR.run; ++IR.warmRun;
+  const was = keep ? irCur()?.id : undefined, ii = IR.ii;
+  Object.assign(IR, {busy:false, drag:false, pending:false, finished:false, fetchFor:null, loading:!IR.Q.length});
+  clearTimeout(IR.fetchT); clearTimeout(IR.sumT); clearTimeout(IR.verT);
+  $("#irStage .ir-verdict")?.remove(); IR.slides.clear();
+  irRender();
+  let data;
+  try { data = await irFetch(); }
+  catch (e) {
+    if (run !== IR.run) return;
+    Object.assign(IR, {error:e.message, loading:false, Q:[], byId:new Map(), n:{}});
+    $("#irList").innerHTML = ""; irRenderChips();
+    return irRender();
+  }
+  if (run !== IR.run) return;
+  IR.error = null; IR.loading = false; IR.n = data.n;
+  IR.Q = data.items; IR.Q.sort(IR_SORT[IR.order]); IR.byId = new Map(IR.Q.map((t, ti) => [t.id, ti]));
+  const start = was != null ? IR.byId.get(was) ?? 0 : 0;
+  const nx = irSeek(start, was != null ? ii : 0, 1, {open:true, wait:true});
+  IR.ti = start; IR.ii = was != null && IR.Q[start] ? Math.min(ii, Math.max(0, irSlides(start).length - 1)) : 0; // it may have left the queue
+  if (nx) { if (nx[0] === "wait") IR.held = true; [IR.ti, IR.ii] = nx[0] === "wait" ? [nx[1], 0] : nx; }
+  else IR.finished = IR.Q.length > 0;
+  irRenderList(); irRenderChips(); irRender();
+  irWarm();
+}
+// Count images ahead: the saved screenshots of every torrent in the queue, a few at a time and
+// never a tracker read, so the totals and the tally are right and "Fewest images" can sort.
+async function irWarm() {
+  const run = ++IR.warmRun, todo = IR.Q.map(t => t.id);
+  IR.warmTotal = todo.filter(id => !detailsCache.has(id) && !peekMiss.has(id)).length; IR.warmDone = 0;
+  irRenderSum();
+  const worker = async () => {
+    let id;
+    while (run === IR.warmRun && (id = todo.shift()) != null) {
+      if (detailsCache.has(id) || peekMiss.has(id)) continue;
+      await peekDetails(id);
+      IR.warmDone++;
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  if (run !== IR.warmRun) return;
+  IR.warmTotal = IR.warmDone = 0;
+  if (IR.order === "few" && !IR.error && !IR.loading) irResort();
+  irRenderSum();
+}
+// Now that every count is known, put the queue in that order; the torrent on screen stays there.
+function irResort() {
+  const cur = irCur()?.id, ii = IR.ii;
+  IR.Q.sort(IR_SORT[IR.order]); IR.byId = new Map(IR.Q.map((t, ti) => [t.id, ti]));
+  if (cur != null) { IR.ti = IR.byId.get(cur) ?? 0; IR.ii = ii; }
+  irRenderList(); irRender();
+}
+function irCounts() {
+  const c = {total: IR.Q.length, imgs:0, dec:0, dl:0, vw:0, open:0, none:0, marks:0};
+  IR.Q.forEach((it, ti) => {
+    const s = irSlides(ti);
+    c.imgs += s.length;
+    for (let i = 0; i < s.length; i++) if (IR.D.has(irImgKey(ti, i))) c.dec++;
+    const v = irVerdict(ti);
+    if (v === "download_later") c.dl++; else if (v === "viewed") c.vw++; else if (s.length) c.open++; else if (detailsCache.has(it.id)) c.none++; else c.open++;
+    if (v && it.mark !== v) c.marks++;
+  });
+  return c;
+}
+
+/* ---- render ---- */
+const IR_ZERO = {total:0, imgs:0, dec:0, dl:0, vw:0, open:0, none:0, marks:0};
+const irN = (n, word) => `<b>${n}</b> ${n === 1 ? word : word + "s"}`;
+const irMarks = n => `${n} ${n === 1 ? "mark" : "marks"}`;
+function irRender() {
+  const c = IR.loading || IR.error ? IR_ZERO : irCounts();
+  if (IR.drag || IR.busy) IR.pending = true;
+  else {
+    IR.pending = false;
+    if (IR.loading) irRenderMsg("Loading the queue…");
+    else if (IR.error) irRenderMsg(`Can't load torrents. ${IR.error}`, true);
+    else if (!irCur() || IR.finished) irRenderEnd(c);
+    else { irRenderHead(); irRenderStage(); }
+  }
+  irRenderTop(); irRenderTally(c); irRenderActs(); irMarkCurrent(); irRenderSum(c);
+  swPrefetch();
+}
+function irRenderMsg(text, retry) {
+  $("#irHead").innerHTML = "";
+  setHTML($("#irFrame"), `<div class="ir-msg"><p>${esc(text)}</p>${retry ? '<button type="button" class="ir-ghost" data-ir="reload">Try again</button>' : ""}</div>`);
+}
+function irRenderEnd(c) {
+  const n = c.dl + c.vw;
+  const line = [c.dl ? `${plural(c.dl, "torrent")} to Download later` : "", c.vw ? `${plural(c.vw, "torrent")} to Viewed` : "", c.none ? `${plural(c.none, "torrent")} without images, left as ${c.none === 1 ? "it is" : "they are"}` : ""].filter(Boolean).join(" · ");
+  $("#irHead").innerHTML = "";
+  setHTML($("#irFrame"), `<div class="ir-end"><h3>${!c.total ? "Nothing to review" : n ? "Queue cleared" : "Nothing left to decide"}</h3>
+    ${c.total ? `<p>${line}.</p>` : "<p>Pick more sources or a longer date range above.</p>"}
+    ${n ? `<p>Nothing is marked until you apply ${n === 1 ? "it" : "them"}.</p><button type="button" class="ir-primary" data-ir="summary">Review and apply</button>` : ""}
+    ${IR.marked ? `<p class="ir-muted">${plural(IR.marked, "torrent")} marked this session.</p>` : ""}
+    <button type="button" class="ir-ghost" data-ir="close">Back to the list</button></div>`);
+}
+function irRenderTop() {
+  const c = IR.loading || IR.error ? IR_ZERO : irCounts(), done = c.dl + c.vw + c.none;
+  $("#irCount").textContent = c.total ? `${done} of ${c.total} decided` : "";
+  $("#irProg").style.width = `${c.total ? done / c.total * 100 : 0}%`;
+  irBlurState();
+}
+function irBlurState() {
+  const on = document.body.classList.contains("blur"), b = $("#irBlur");
+  b.setAttribute("aria-pressed", on); b.textContent = on ? "Blur on" : "Blur off";
+}
+function irPipLabel(ti, i, n) {
+  const d = irState(ti, i), what = i === 0 && posterUrl(IR.Q[ti]) ? "Poster" : `Screenshot ${i + (posterUrl(IR.Q[ti]) ? 0 : 1)}`;
+  return `${what}, image ${i + 1} of ${n}${d === "keep" ? ", kept" : d === "skip" ? ", skipped" : d === "auto" ? ", skipped because one was kept" : ", not decided yet"}`;
+}
+function irRenderHead() {
+  const ti = IR.ti, it = IR.Q[ti], s = irSlides(ti);
+  setHTML($("#irHead"), `<div class="ir-ht"><div class="ir-meta">${catsOn() ? `<span>${esc(CATS[it.category] ?? `Category ${it.category}`)}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span><b>${it.seeders}</b> seeding</span><span class="ir-age">${fmtAgo(it.uploaded_at)}</span><span>Torrent ${ti + 1} of ${IR.Q.length}</span></div>
+    <h3 class="ir-title" title="${esc(it.title)}">${esc(clean(it.title))}</h3></div>
+    <div class="ir-pips" role="group" aria-label="Images of this torrent">${s.map((_, i) => `<button type="button" class="ir-pip${irState(ti, i) ? ` ${irState(ti, i)}` : ""}${i === IR.ii ? " cur" : ""}" data-pip="${i}" aria-label="${irPipLabel(ti, i, s.length)}"${i === IR.ii ? ' aria-current="true"' : ""}></button>`).join("")}</div>`);
+}
+function irImgLoad() {
+  if (!this.naturalWidth) return;
+  ratios.set(new URL(this.src).searchParams.get("u"), this.naturalWidth / this.naturalHeight);
+  irSizeCard();
+}
+function irRenderStage() {
+  const ti = IR.ti, it = IR.Q[ti], id = it.id, kind = irKind(ti), s = irSlides(ti);
+  IR.ii = Math.max(0, Math.min(IR.ii, s.length - 1));
+  const busy = detailsBusy.get(id), err = detailsCache.get(id)?.error;
+  let html;
+  if (kind !== "images") {
+    html = `<div class="ir-msg"><p>${busy === "tracker" ? "Fetching screenshots from the tracker…" : busy === "load" ? "Loading screenshots…" : "Looking up this torrent's screenshots…"}</p></div>`;
+  } else {
+    const i = IR.ii, url = s[i], d = irState(ti, i), poster = i === 0 && !!posterUrl(it);
+    // Decided as far as we know, with screenshots still to come: say so, and stay until they have.
+    const waiting = !detailsCache.has(id) && !IR.D.get(irAuto(ti)) && !irHasOpen(ti);
+    html = `<div class="ir-card${IR.revealed ? " revealed" : ""}${IR.held ? " held" : ""}" id="irCard">${url ? `<img src="${esc(pic(url))}" alt="" draggable="false" referrerpolicy="no-referrer" onerror="this.closest('.ir-card').classList.add('noimg')">` : ""}
+      <span class="ir-tag">${poster ? "Poster" : `Screenshot ${i + (posterUrl(it) ? 0 : 1)}`} · ${i + 1}/${s.length}${d === "keep" ? " · kept" : d ? " · skipped" : ""}${err ? " · couldn't get its screenshots" : ""}</span>
+      ${err ? '<button type="button" class="ir-retry" data-ir="retry">Try again</button>' : ""}
+      <span class="ir-stamp k" aria-hidden="true">KEEP</span><span class="ir-stamp s" aria-hidden="true">SKIP</span></div>
+      ${waiting && d ? `<span class="ir-note${busy ? " fetching" : ""}">${busy === "tracker" ? "Fetching screenshots from the tracker…" : busy === "load" ? "Loading screenshots…" : "Waiting for its screenshots…"}</span>` : ""}`;
+    s.forEach(preload);
+  }
+  setHTML($("#irFrame"), html);
+  if (kind === "images") {
+    const img = $("#irCard img");
+    if (img) { img.onload = irImgLoad; if (img.complete && img.naturalWidth) irImgLoad.call(img); }
+    irSizeCard();
+  }
+  irWantDetails(it, kind === "wait");
+  irSay(it, s);
+}
+// The card is as large as the stage allows at the picture's shape; the shape is known once the
+// browser has the picture, which the preloads usually arranged beforehand.
+function irSizeCard() {
+  const card = $("#irCard"), st = $("#irStage");
+  if (!card || !st.clientWidth || !irCur()) return;
+  const ti = IR.ti, poster = IR.ii === 0 && !!IR.Q[ti].poster_url, url = irSlides(ti)[IR.ii];
+  const r = ratios.get(url) ?? (poster ? 2 / 3 : IR.lastShot ?? 16 / 9);
+  if (!poster && ratios.has(url)) IR.lastShot = r;
+  const W = st.clientWidth, H = st.clientHeight;
+  let w = W, h = w / r;
+  if (h > H) { h = H; w = h * r; }
+  card.style.width = `${Math.max(1, Math.floor(w))}px`; card.style.height = `${Math.max(1, Math.floor(h))}px`;
+}
+function irSay(it, s) {
+  const key = it.id + ":" + IR.ii;
+  if (IR.said === key) return;
+  IR.said = key;
+  const d = irState(IR.ti, IR.ii);
+  $("#irAnnounce").textContent = `${clean(it.title)}. Torrent ${IR.ti + 1} of ${IR.Q.length}. Image ${IR.ii + 1} of ${s.length}${d ? `, ${d === "keep" ? "kept" : "skipped"}` : ""}.`;
+}
+function irRenderActs() {
+  const shown = !!irCur() && !IR.finished && !IR.loading && !IR.error && irKind(IR.ti) === "images";
+  const act = a => $(`#irActs [data-ir="${a}"]`);
+  act("skip").disabled = act("keep").disabled = !shown || IR.busy;
+  act("prev").disabled = !shown || !irSeek(IR.ti, IR.ii - 1, -1);
+  act("next").disabled = !shown || !irSeek(IR.ti, IR.ii + 1, 1);
+  act("full").disabled = !shown;
+  act("undo").disabled = !IR.undo.length && S.undos.length <= IR.undoBase;
+  act("reveal").hidden = !(shown && document.body.classList.contains("blur") && !IR.revealed);
+}
+function irRenderTally(c) {
+  const n = c.dl + c.vw, a = $("#irApply");
+  $("#irTally").innerHTML = `<div style="--c:var(--get)"><b>${c.dl}</b><span>Download later</span></div><div style="--c:var(--viewed)"><b>${c.vw}</b><span>Viewed</span></div><div style="--c:var(--faint)"><b>${c.open}</b><span>Still open</span></div>`;
+  $("#irLCount").textContent = IR.loading || IR.error ? "" : `${plural(c.dec, "decision")}${c.none ? ` · ${plural(c.none, "torrent")} without images` : ""}`;
+  a.textContent = IR.applying ? "Applying…" : c.marks ? `Apply ${irMarks(c.marks)}` : "Apply marks";
+  a.disabled = !n || IR.applying;
+  $("#irListBtn").textContent = $("#irLed").classList.contains("open") ? "Hide list" : `List${c.total ? ` (${c.total})` : ""}`;
+}
+function irRenderSum(c) {
+  c ??= IR.loading || IR.error ? IR_ZERO : irCounts();
+  const f = filterText();
+  $("#irQtext").innerHTML = [c.total ? irN(c.total, "torrent") : "", c.imgs ? irN(c.imgs, "image") : "", IR.warmTotal ? `counting images ${Math.min(IR.warmDone, IR.warmTotal)}/${IR.warmTotal}` : "", c.none ? `${plural(c.none, "torrent")} without images` : "", f].filter(Boolean).join(" · ");
+}
+function irRenderChips() {
+  const focus = document.activeElement?.dataset?.src; // the chips come back whole: keep the one that was focused
+  $("#irSrc").innerHTML = IR_SRC.map(([k, l, col]) => `<button type="button" class="ir-chip" style="--c:${col}" data-src="${k}" aria-pressed="${IR.src.has(k)}"><i aria-hidden="true"></i>${l}${IR.src.has(k) && IR.n[k] != null ? ` <b>${IR.n[k]}</b>` : ""}</button>`).join("");
+  if (focus) $(`#irSrc [data-src="${focus}"]`)?.focus();
+}
+// Key hints in the review, in the keys as bound now.
+function irRenderKeys() {
+  const kbd = k => `<kbd>${esc(k)}</kbd>`;
+  $("#irActs [data-ir=undo] kbd").textContent = keyOf("undo");
+  $("#irActs [data-ir=reveal] kbd").textContent = keyOf("lbReveal");
+  $("#irHint").innerHTML = `<span>${kbd("←")} skip</span><span>${kbd("→")} or ${kbd("Space")} keep</span><span>${kbd("↑")} ${kbd("↓")} look without deciding</span><span>${kbd(keyOf("undo"))} undo</span><span>${kbd(keyOf("blur"))} blur</span><span>${kbd(keyOf("lbReveal"))} show</span><span>${kbd("Enter")} full size</span><span>${kbd("Esc")} leave</span>`;
+  $("#irBlur").title = `Blur images (${keyOf("blur")})`;
+  $("#irActs [data-ir=undo]").title = `Undo the last keep or skip (${keyOf("undo")})`;
+  $("#irActs [data-ir=reveal]").title = `Show a blurred image (${keyOf("lbReveal")})`;
+  $("#irActs [data-ir=prev]").title = "Previous image (↑)";
+  $("#irActs [data-ir=next]").title = "Next image (↓)";
+  $("#irActs [data-ir=full]").title = "Full size (Enter)";
+}
+function irLiHTML(ti, cur) {
+  const t = IR.Q[ti], v = irVerdict(ti), kind = irKind(ti), s = irSlides(ti);
+  const [label, col] = v ? IR_V[v] : kind === "none" ? IR_NONE : IR_OPEN;
+  return `<button type="button" class="ir-li${cur ? " cur" : ""}" data-ti="${ti}"${cur ? ' aria-current="true"' : ""}>${poster(t)}<span class="t">${esc(clean(t.title))}</span><span class="row2"><span class="pips" aria-hidden="true">${s.map((_, i) => `<i class="${irState(ti, i) ?? ""}"></i>`).join("")}</span><span class="v" style="--c:${col}">${label}</span></span></button>`;
+}
+// One torrent's line in the tally, after its decisions or images changed.
+// The whole tally list, as the queue is (re)built. A row that had the keyboard's focus keeps it.
+function irRenderList() {
+  const f = document.activeElement?.closest?.(".ir-li"), id = f ? IR.Q[+f.dataset.ti]?.id : null;
+  $("#irList").innerHTML = IR.Q.map((_, ti) => irLiHTML(ti, false)).join("");
+  if (id != null) $(`#irList [data-ti="${IR.byId.get(id)}"]`)?.focus();
+}
+function irUpdateLi(ti) {
+  const el = $("#irList").querySelector(`[data-ti="${ti}"]`);
+  if (el) el.outerHTML = irLiHTML(ti, el.classList.contains("cur"));
+}
+function irMarkCurrent() {
+  const list = $("#irList"), old = list.querySelector(".ir-li.cur"), next = list.querySelector(`[data-ti="${IR.ti}"]`);
+  if (old === next) return;
+  // The list follows the review only while it shows it: left to scroll on its own, it stays put.
+  const follow = old && irVisible(list, old);
+  old?.classList.remove("cur"); old?.removeAttribute("aria-current");
+  next?.classList.add("cur"); next?.setAttribute("aria-current", "true");
+  if (follow) next?.scrollIntoView({block:"nearest"});
+}
+function irVisible(box, el) {
+  const b = box.getBoundingClientRect(), r = el.getBoundingClientRect();
+  return b.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1;
+}
+// Tallies and lines that depend on a torrent's images: brought up to date once a frame at most.
+function irDirty(id) {
+  IR.dirty.add(id);
+  if (IR.dirtyT) return;
+  IR.dirtyT = requestAnimationFrame(() => {
+    IR.dirtyT = 0;
+    const ids = [...IR.dirty]; IR.dirty.clear();
+    for (const x of ids) { const ti = IR.byId.get(x); if (ti != null) irUpdateLi(ti); }
+    irRenderSum();
+  });
+}
+function irSheet(on) {
+  const led = $("#irLed");
+  on = on ?? !led.classList.contains("open");
+  led.classList.toggle("open", on);
+  $("#irListBtn").setAttribute("aria-expanded", String(on));
+  $("#irListBtn").textContent = on ? "Hide list" : `List${IR.Q.length ? ` (${IR.Q.length})` : ""}`;
+  if (on) $("#irList .ir-li.cur")?.scrollIntoView({block:"nearest"});
+}
+
+/* ---- apply ---- */
+function irGroups() {
+  const g = {download_later: [], viewed: []};
+  IR.Q.forEach((t, ti) => { const v = irVerdict(ti); if (v) g[v].push(t); });
+  return g;
+}
+function irSummary() {
+  const g = irGroups();
+  // Torrents that already carry their verdict are decided too; nothing needs sending for them.
+  const same = [...g.download_later, ...g.viewed].filter(t => t.mark === irVerdict(IR.byId.get(t.id))).length;
+  const kept = []; let total = 0, open = 0;
+  IR.Q.forEach((_, ti) => { if (!irVerdict(ti) && irKind(ti) !== "none") open++; irSlides(ti).forEach((u, i) => { total++; if (irState(ti, i) === "keep") kept.push(u); }); });
+  const n = g.download_later.length + g.viewed.length - same;
+  const blur = document.body.classList.contains("blur");
+  $("#irSumBody").innerHTML = `<p>${[g.download_later.length ? `${irN(g.download_later.length, "torrent")} to <b style="color:${MARKS.download_later.c}">Download later</b>` : "",
+    g.viewed.length ? `${irN(g.viewed.length, "torrent")} to <b style="color:${MARKS.viewed.c}">Viewed</b>` : "",
+    same ? `${plural(same, "torrent")} already marked that way` : "", open ? `${plural(open, "torrent")} left as ${open === 1 ? "it" : "they"} ${open === 1 ? "is" : "are"}` : ""]
+    .filter(Boolean).join(" · ") || "Nothing is decided yet."}.</p>
+    <p>You kept ${kept.length ? `<b>${kept.length}</b> of ${plural(total, "image")} (${total ? Math.round(kept.length / total * 100) : 0}%)` : `none of ${plural(total, "image")}`}. Kept images aren't saved: they only decide each torrent's mark.</p>
+    ${kept.length ? `<div class="ir-sumgrid">${kept.slice(0, 24).map(u => `<div><img src="${esc(pic(u))}" alt="" loading="lazy" referrerpolicy="no-referrer"></div>`).join("")}</div>
+    <p class="ir-muted">${kept.length > 24 ? `${kept.length - 24} more kept. ` : ""}${blur ? `<button type="button" class="linkbtn" id="irSumShow" aria-pressed="false">Show the kept images</button>` : ""}</p>` : ""}`;
+  $("#irSumApply").textContent = n ? `Apply ${irMarks(n)}` : "Done";
+  const d = $("#irSummary");
+  d.returnValue = ""; d.classList.remove("reveal");
+  d.showModal();
+}
+$("#irSummary").addEventListener("click", e => {
+  const b = e.target.closest("#irSumShow");
+  if (!b) return;
+  const on = !$("#irSummary").classList.contains("reveal");
+  $("#irSummary").classList.toggle("reveal", on);
+  b.setAttribute("aria-pressed", String(on)); b.textContent = on ? "Hide the kept images" : "Show the kept images";
+});
+$("#irSummary").addEventListener("close", () => { if ($("#irSummary").returnValue === "apply") irApply(); });
+// Confirming the summary: one request per mark, so each batch is one change in the usual undo list.
+async function irApply() {
+  if (IR.applying) return;
+  const g = irGroups();
+  // Decided torrents are through for this session once handled, whether or not their mark changes.
+  const settled = new Set([...g.download_later, ...g.viewed].map(t => t.id));
+  const batches = Object.entries(g).map(([mark, items]) => [mark, items.filter(t => t.mark !== mark).map(t => t.id)]).filter(([, ids]) => ids.length);
+  IR.applying = true; irRenderTally(irCounts());
+  const done = new Set(); let failed = null, sent = 0;
+  for (const [mark, ids] of batches) {
+    try {
+      const res = await api("POST", "/api/marks", {ids, mark});
+      pushUndo({kind:"mark", previous:res.previous, mark}); count(mark, ids.length);
+      marksChanged(ids, mark);
+      S.items.forEach(i => { if (ids.includes(i.id)) i.mark = mark; });
+      ids.forEach(id => done.add(id)); sent += ids.length; IR.marked += ids.length;
+    } catch (e) { failed = e.message; break; }
+  }
+  IR.applying = false;
+  if (!failed) for (const id of settled) done.add(id);
+  if (!IR.open) return;
+  for (const id of done) { IR.done.add(id); irForget(id); }
+  await irRequeue({keep:true});
+  if (failed) return toast(`Couldn't save. ${failed}`, false);
+  if (sent) toast(batches.filter(([, ids]) => done.has(ids[0])).map(([mark, ids]) => `${plural(ids.length, "torrent")} moved to ${MARKS[mark].label}`).join(", "));
+}
+// Take a torrent's decisions out of the review: applied, so there is nothing left to decide.
+function irForget(id) {
+  for (const k of IR.D.keys()) if (k.startsWith(id + ":")) IR.D.delete(k);
+  IR.undo = IR.undo.filter(u => u.every(([k]) => k.split(":")[0] !== String(id)));
+}
+
+/* ---- open and close ---- */
+async function openReview() {
+  if (IR.open) return;
+  closeDrawer(); setRail(false); armRate(false);
+  $(".top").classList.remove("more"); $("#moreBtn").ariaExpanded = "false";
+  Object.assign(IR, {open:true, loading:true, error:null, applying:false, undoBase:S.undos.length});
+  IR.D.clear(); IR.undo = []; IR.done.clear(); IR.marked = 0; IR.slides.clear(); IR.said = "";
+  $("#review").hidden = false; $("#vReview").ariaPressed = "true";
+  $("#irFirstKeep").checked = IR.firstKeep;
+  irRenderChips(); irRenderKeys();
+  await irRequeue();
+  $("#review").focus();
+}
+// Leaving loses what isn't applied, so that is asked first (in the page: a dialog, never confirm()).
+function irRequestClose() {
+  const c = IR.loading || IR.error ? IR_ZERO : irCounts();
+  if (!c.dec) return closeReview();
+  const d = $("#irLeave");
+  $("#irLeaveMsg").textContent = `${plural(c.dec, "decision")} from this review ${c.dec === 1 ? "is" : "are"}n't marked yet. Leaving loses ${c.dec === 1 ? "it" : "them"}.`;
+  d.returnValue = ""; d.showModal();
+}
+$("#irLeave").addEventListener("close", () => { if ($("#irLeave").returnValue === "leave") closeReview(); });
+async function closeReview() {
+  if (!IR.open) return;
+  IR.open = false; ++IR.run; ++IR.warmRun;
+  clearTimeout(IR.fetchT); clearTimeout(IR.sumT); clearTimeout(IR.verT);
+  Object.assign(IR, {busy:false, drag:false, pending:false, applying:false, fetchFor:null});
+  $("#review").hidden = true; $("#vReview").ariaPressed = "false";
+  $("#irLed").classList.remove("open"); $("#irQbar").classList.remove("open"); $("#irQbtn").setAttribute("aria-expanded", "false");
+  $("#irStage .ir-verdict")?.remove();
+  // The list underneath is out of date wherever marks were applied: read it again.
+  const last = irCur(); if (last) S.focus = last.id;
+  IR.Q = []; IR.byId = new Map(); IR.slides.clear();
+  await load(); scrollFocus(); main.focus({preventScroll:true});
+}
+// Keys in the review. The usual key map, with the arrows, Space, Enter and Esc fixed.
+function irKey(e) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key, t = e.target;
+  if (t.closest?.("select, input")) { if (k === "Escape") t.blur(); return; } // the control handles its own keys
+  if ((k === "Enter" || k === " ") && t.closest?.("button, a")) return;      // a focused button presses itself
+  if (!S.keys && !["Escape", "Enter", " ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(k)) return;
+  clearTimeout(IR.sumT);
+  if (k === "ArrowLeft") { e.preventDefault(); irDecide("skip"); }
+  else if (k === "ArrowRight" || k === " ") { e.preventDefault(); irDecide("keep"); }
+  else if (k === "ArrowDown" || k === "ArrowUp") { e.preventDefault(); irLook(k === "ArrowDown" ? 1 : -1); }
+  else if (k === "Escape") { if ($("#irLed").classList.contains("open")) return irSheet(false); e.preventDefault(); irRequestClose(); }
+  else if (hit("review", e)) irRequestClose();
+  else if (k === "Enter" || hit("open", e)) { e.preventDefault(); irFull(); }
+  else if (hit("undo", e)) { e.preventDefault(); irUndo(); }
+  else if (hit("lbReveal", e)) { e.preventDefault(); irReveal(); }
+  else if (hit("blur", e)) { setBlur(!document.body.classList.contains("blur")); irRenderTop(); irRenderActs(); }
+  else if (hit("titles", e)) setHideTitles(!document.body.classList.contains("hide-titles"));
+  else if (hit("help", e)) $("#help").showModal();
+}
+
+/* ---- events ---- */
+$("#review").addEventListener("click", e => {
+  const el = e.target.closest("[data-ir], [data-src], [data-ti], [data-pip]");
+  if (!el) return;
+  clearTimeout(IR.sumT);
+  if (el.dataset.src) { IR.src.has(el.dataset.src) ? IR.src.delete(el.dataset.src) : IR.src.add(el.dataset.src); return irRequeue(); }
+  if (el.dataset.ti != null) return irJump(+el.dataset.ti);
+  if (el.dataset.pip != null) { IR.finished = false; IR.held = false; irPlace(IR.ti, +el.dataset.pip); return irRender(); }
+  switch (el.dataset.ir) {
+    case "close": return irRequestClose();
+    case "skip": return irDecide("skip");
+    case "keep": return irDecide("keep");
+    case "undo": return irUndo();
+    case "reveal": return irReveal();
+    case "prev": return irLook(-1);
+    case "next": return irLook(1);
+    case "full": return irFull();
+    case "summary": return irSummary();
+    case "list": return irSheet();
+    case "reload": return irRequeue();
+    case "retry": { const id = irCur().id; detailsCache.delete(id); IR.slides.delete(id); return fetchDetails(id); }
+  }
+});
+$("#irSince").onchange = e => { IR.since = e.target.value; irRequeue(); };
+$("#irOrder").onchange = e => { IR.order = e.target.value; irRequeue(); };
+$("#irFirstKeep").onchange = e => { IR.firstKeep = e.target.checked; localStorage.setItem("bbt_ir_first_keep", e.target.checked ? "1" : "0"); };
+$("#irBlur").onclick = () => { setBlur(!document.body.classList.contains("blur")); irRenderTop(); irRenderActs(); };
+// On a phone the queue builder folds away behind its summary line.
+$("#irQbtn").onclick = () => { const on = $("#irQbar").classList.toggle("open"); $("#irQbtn").setAttribute("aria-expanded", String(on)); };
+// A tap beside the tally sheet closes it.
+$("#review").addEventListener("pointerdown", e => {
+  if ($("#irLed").classList.contains("open") && !e.target.closest("#irLed")) irSheet(false);
+});
+// Drag the picture: past the line it's a decision, with its stamp; short of it the card springs
+// back. A tap shows a blurred picture, or steps to the previous (left third) or next image.
+$("#irStage").addEventListener("pointerdown", e => {
+  const card = e.target.closest("#irCard");
+  if (!card || e.button !== 0 || e.target.closest("button, a") || IR.busy) return;
+  const x0 = e.clientX, y0 = e.clientY;
+  let dx = 0, dy = 0, moved = false;
+  card.setPointerCapture(e.pointerId); card.style.transition = "none";
+  const stamp = (k, v) => { const s = card.querySelector(`.ir-stamp.${k}`); if (s) s.style.opacity = v; };
+  const move = m => {
+    dx = m.clientX - x0; dy = m.clientY - y0;
+    if (!moved && Math.hypot(dx, dy) < 6) return;
+    moved = true; IR.drag = true;
+    card.style.transform = `translateX(${dx}px) rotate(${dx / 20}deg)`;
+    stamp("k", dx > 0 ? clamp01(dx / IR_LINE) : 0);
+    stamp("s", dx < 0 ? clamp01(-dx / IR_LINE) : 0);
+  };
+  const done = ev => {
+    card.removeEventListener("pointermove", move); card.removeEventListener("pointerup", done); card.removeEventListener("pointercancel", done);
+    IR.drag = false;
+    if (!moved) { if (ev.type !== "pointercancel" && irKind(IR.ti) === "images") irTap(ev, card); return IR.pending ? irRender() : irRenderActs(); }
+    const back = () => { card.style.transition = ""; card.style.transform = ""; for (const s of card.querySelectorAll(".ir-stamp")) s.style.opacity = 0; };
+    if (ev.type === "pointercancel" || Math.abs(dx) <= IR_LINE || Math.abs(dx) < Math.abs(dy)) { back(); return IR.pending ? irRender() : undefined; }
+    for (const s of card.querySelectorAll(".ir-stamp")) s.style.opacity = 0;
+    // irDecide flies the card on from where it was let go; with nothing to decide, it springs back.
+    if (!irDecide(dx > 0 ? "keep" : "skip")) back();
+  };
+  card.addEventListener("pointermove", move); card.addEventListener("pointerup", done); card.addEventListener("pointercancel", done);
+});
+function irTap(ev, card) {
+  if (document.body.classList.contains("blur") && !IR.revealed) return irReveal();
+  const r = card.getBoundingClientRect();
+  irLook(ev.clientX < r.left + r.width / 3 ? -1 : 1);
+}
+new ResizeObserver(() => { if (IR.open) irSizeCard(); }).observe($("#irStage"));
+
 /* ===== older pages (Everything, scroll to the end) ===== */
 const O = {busy:false, msg:"", budgetLeft:null, error:false};
 function olderBlocked() {
@@ -1203,12 +1917,12 @@ async function doSync() {
   checkSyncWait();
 }
 // Background refreshing changes counts on the server: pick them up every few minutes
-// while bbt is on screen. Swipe keeps its own queue, so there only the status updates.
+// while bbt is on screen. Swipe and review keep their own queue, so only the status updates.
 const RELOAD_MS = 5 * 60 * 1000;
 function reloadIfDue() {
   if (document.visibilityState !== "visible" || S.syncing || Date.now() - lastLoad < RELOAD_MS) return;
   lastLoad = Date.now();
-  if (SW.open || document.activeElement?.matches("input, textarea, select")) refreshSummary();
+  if (SW.open || IR.open || document.activeElement?.matches("input, textarea, select")) refreshSummary();
   else loadKeepingPlace();
 }
 setInterval(reloadIfDue, 30 * 1000);
@@ -1236,12 +1950,13 @@ main.addEventListener("click", e => {
   if (e.target.matches(".selbox")) return; // the label forwards its click to the checkbox
   const id = +r.dataset.id;
   if (e.target.classList.contains("sel")) { S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id); renderTarget(); return; }
-  // First click focuses; clicking the focused torrent again opens its details.
-  // On touch the first row is focused before anything is tapped, so its first tap only picks it.
-  if (S.focus === id && S.drawer !== id && !blind()) return openDrawer(id);
-  main.querySelector(".focus")?.classList.remove("focus");
-  S.focus = id; r.classList.add("focus"); pick(); renderTarget();
-  if (S.drawer) openDrawer(id, {delay: FOLLOW_MS});
+  // One click focuses the torrent and opens its details.
+  if (S.focus !== id) {
+    main.querySelector(".focus")?.classList.remove("focus");
+    S.focus = id; r.classList.add("focus"); renderTarget();
+  }
+  pick();
+  if (S.drawer !== id) openDrawer(id);
 });
 $("#bins").addEventListener("click", e => { const b = e.target.closest(".bin"); if (b) setMark(targets(), b.dataset.mark, {advance:true}); });
 $("#drawerIn").addEventListener("click", e => {
@@ -1305,6 +2020,7 @@ function setGrid(on) {
 $("#vList").onclick = () => { setGrid(false); render(); scrollFocus(); };
 $("#vGrid").onclick = () => { setGrid(true); render(); scrollFocus(); };
 $("#vSwipe").onclick = openSwipe;
+$("#vReview").onclick = openReview;
 $("#syncBtn").onclick = doSync;
 $("#helpBtn").onclick = () => $("#help").showModal();
 $("#setBtn").onclick = () => $("#settings").showModal();
@@ -1478,9 +2194,16 @@ document.addEventListener("keydown", e => {
     else if (hit("lbFull", e)) { e.preventDefault(); setFull(!V.full); }
     else if (hit("lbReveal", e)) { e.preventDefault(); revealShots(true); }
     else if (k === "Escape") closeViewer();
+    // Opened from the details panel: the mark keys work as the panel's state buttons do,
+    // and close the viewer since the decision is made.
+    else if (S.drawer && !SW.open && !IR.open && S.keys && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const m = Object.keys(MARKS).find(m => hit(m, e));
+      if (m || hit("unmark", e)) { e.preventDefault(); closeViewer(); setMark([S.drawer], m ?? null); }
+    }
     return;
   }
   if (SW.open) { if (!document.querySelector("dialog[open]")) swipeKey(e); return; }
+  if (IR.open) { if (!document.querySelector("dialog[open]")) irKey(e); return; }
   if (e.target.matches?.("input[type=search],input[type=text],input[type=number],input[type=date],select")) { if (k === "Escape") e.target.blur(); return; }
   if (document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey || e.altKey) return;
   const step = S.grid ? gridCols() : 1;
@@ -1509,6 +2232,7 @@ document.addEventListener("keydown", e => {
   else if (hit("search", e)) { e.preventDefault(); $("#q").focus(); }
   else if (hit("help", e)) $("#help").showModal();
   else if (hit("swipe", e)) openSwipe();
+  else if (hit("review", e)) openReview();
 });
 
 /* ===== key editor (in the Keyboard dialog) ===== */
@@ -1517,7 +2241,7 @@ const ACTION_NAMES = {
   next:"Next torrent", prev:"Previous torrent", open:"Open details", site:"Open on the tracker", search:"Search",
   viewed:"Viewed", view_later:"View later", download_later:"Download later", downloaded:"Downloaded",
   unmark:"Back to New", bulk:"Mark the day viewed", undo:"Undo", rate:"Rate", select:"Select",
-  blur:"Blur posters", titles:"Blur titles", help:"Keyboard help", swipe:"Swipe mode",
+  blur:"Blur posters", titles:"Blur titles", help:"Keyboard help", swipe:"Swipe mode", review:"Image review",
   lbPrev:"Previous screenshot", lbNext:"Next screenshot", lbReveal:"Show a blurred screenshot", lbFull:"Full size or fit",
 };
 function saveKeys() {
@@ -1540,6 +2264,8 @@ function renderKeys() {
   $("#helpBtn").textContent = touch() ? "Help" : "?";
   $("#lbReveal").textContent = touch() ? "Show image" : `Show image (${keyOf("lbReveal")})`;
   $("#vSwipe").title = `Swipe through new torrents (${keyOf("swipe")})`;
+  $("#vReview").title = `Review images one at a time (${keyOf("review")})`;
+  irRenderKeys();
   swHint();
   renderBins();
   if (S.drawer) renderDrawer();
