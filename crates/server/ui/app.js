@@ -40,7 +40,7 @@ const keyOf = a => keyName(KEYS[a]);
 // Shift 1 is "!" on US keyboards; match the physical key so other layouts work too.
 const hit = (a, e) => e.key === KEYS[a] || (KEYS[a] === "!" && e.shiftKey && e.code === "Digit1");
 const VIEWS = [
-  ["new","New","var(--new)"],["top","Most seeded","var(--top)"],["view_later","View later","var(--watch)"],["download_later","Download later","var(--get)"],
+  ["new","New","var(--new)"],["ratio","Ratio","var(--ratio)"],["top","Most seeded","var(--top)"],["view_later","View later","var(--watch)"],["download_later","Download later","var(--get)"],
   ["downloaded","Downloaded","var(--got)"],["viewed","Viewed","var(--viewed)"],["all","Everything","var(--faint)"],
 ];
 const DAY = 86400, ICT = 7 * 3600;
@@ -60,7 +60,7 @@ function saveCats() {
   api("PUT", "/api/prefs", {categories}).catch(e => toast(`Couldn't save categories. ${e.message}`, false));
 }
 const S = {
-  view:"new", cats:loadCats(), range:"0", from:"", sort:"new", q:"",
+  view:location.hash === "#ratio" ? "ratio" : "new", cats:loadCats(), range:"0", from:"", sort:"new", q:"",
   grid:false, free:false, sticky:localStorage.getItem("bbt_sticky")==="1",
   items:[], summary:null, lastVisit:null, focus:null, sel:new Set(), undos:[], drawer:null,
   syncing:false, downloading:new Set(), refreshing:new Set(), loadSeq:0, keys:localStorage.getItem("bbt_keys") !== "0",
@@ -139,7 +139,9 @@ const dated = () => S.view === "new" || S.view === "all";
 // Lists that keep every torrent whatever its mark, so marks show as tags and rows stay put.
 const mixedView = () => S.view === "all";
 // Lists of unmarked torrents only: any mark takes a row out.
-const unmarkedView = () => S.view === "new" || S.view === "top";
+const unmarkedView = () => S.view === "new" || S.view === "top" || S.view === "ratio";
+// Lists in their own order, which Sort doesn't change.
+const ownOrder = () => S.view === "top" || S.view === "ratio";
 function rangeText() {
   if (S.range === "last") return S.lastVisit ? "since your last visit" : "in the last day";
   if (S.range === "custom") return S.from ? `since ${new Date(S.from + "T12:00:00+07:00").toLocaleDateString("en-GB", {day:"numeric", month:"short"})}` : "today";
@@ -175,8 +177,9 @@ function syncRange() {
   const on = dated();
   $("#range").disabled = !on; $("#from").disabled = !on;
   $("#rangeField").title = on ? "" : "From only filters New and Everything";
-  const top = S.view === "top";
-  $("#sort").disabled = top; $("#sort").title = top ? "Most seeded keeps the tracker's order" : "";
+  const own = ownOrder();
+  $("#sort").disabled = own;
+  $("#sort").title = S.view === "top" ? "Most seeded keeps the tracker's order" : S.view === "ratio" ? "Ratio is ranked by its own score" : "";
 }
 
 /* ===== loading ===== */
@@ -220,6 +223,7 @@ function groups() {
     const at = S.summary?.top?.fetched_at;
     return [{key:"top", label:`On the tracker${at ? `, read ${fmtAgo(at)}` : ""}`, items:S.items}];
   }
+  if (S.view === "ratio") return [{key:"ratio", label:"Best to download now", sub:ratioWatchText(), items:S.items}];
   if (S.sort !== "new") return [{key:"all", label:VIEWS.find(v => v[0] === S.view)[1], items:S.items}];
   const m = new Map();
   for (const it of S.items) { const k = dayKey(it.uploaded_at); if (!m.has(k)) m.set(k, []); m.get(k).push(it); }
@@ -237,15 +241,37 @@ function otherTag(it) {
 }
 function tags(it) {
   const mark = mixedView() && it.mark ? `<span class="tag state" style="--state:${MARKS[it.mark].c}">${MARKS[it.mark].label}</span>` : "";
-  return `${catsOn() ? `<span class="tag">${esc(CATS[it.category] ?? `Category ${it.category}`)}</span>` : ""}${it.sticky ? '<span class="tag sticky">Sticky</span>' : ""}${it.free ? '<span class="tag free">Free</span>' : ""}${it.multiplier ? `<span class="tag free">${esc(it.multiplier)} up</span>` : ""}${mark}${otherTag(it)}${it.rating ? `<span class="stars" title="Your rating: ${it.rating} of 5">★${it.rating}</span>` : ""}<span>${esc(it.uploader ?? "")}</span>`;
+  return `${ratioTags(it)}${catsOn() ? `<span class="tag">${esc(CATS[it.category] ?? `Category ${it.category}`)}</span>` : ""}${it.sticky ? '<span class="tag sticky">Sticky</span>' : ""}${it.free ? `<span class="tag free">${/^\d+%$/.test(it.free) && it.free !== "100%" ? `Free ${esc(it.free)}` : "Free"}</span>` : ""}${it.multiplier ? `<span class="tag free">${esc(it.multiplier)} up</span>` : ""}${mark}${otherTag(it)}${it.rating ? `<span class="stars" title="Your rating: ${it.rating} of 5">★${it.rating}</span>` : ""}<span>${esc(it.uploader ?? "")}</span>`;
 }
 const stateOf = it => it.mark ?? "new";
 const stateAttr = it => ({viewed:"viewed", view_later:"watch", download_later:"get", downloaded:"got", new:"new"})[stateOf(it)];
 // One number column, and it follows the sort: seeders by default, else what you sorted by.
 const STATS = {seed:["Seeds", "seeders"], leech:["Leech", "leechers"], snatch:["Snatched", "snatched"]};
 // Sorted by a ranking model, the number column shows each torrent's place.
-const ranked = () => S.view !== "top" && S.sort.startsWith("rank:");
-const stat = () => S.view === "top" ? STATS.seed : ranked() ? ["Rank", null] : STATS[S.sort] ?? STATS.seed;
+const ranked = () => !ownOrder() && S.sort.startsWith("rank:");
+const stat = () => S.view === "top" ? STATS.seed : S.view === "ratio" ? ["Leech/seed", null] : ranked() ? ["Rank", null] : STATS[S.sort] ?? STATS.seed;
+const RATIO_HOURS = 8;
+// What the fast reads of the newest pages are doing, for the Ratio list.
+function ratioWatchText() {
+  const r = S.summary?.refresh;
+  if (!r?.enabled || !r.watch) return "Background reading of the newest pages is off, so counts only change when you sync.";
+  if (r.paused) return "Background reading is paused: resume it from the status line.";
+  if (r.quiet_until) return `bbt isn't reading the tracker during quiet hours, until ${fmtTime(r.quiet_until)}.`;
+  return r.watch_at ? `Newest page read ${fmtAgo(r.watch_at)}; bbt reads it every 2 minutes.` : "bbt reads the newest page every 2 minutes.";
+}
+// Ratio list: leechers to seeders, and leechers joining (or leaving) over the last hour.
+function trendHTML(it) {
+  const d = it.leech_change;
+  if (!d) return "";
+  return `<span class="trend ${d > 0 ? "up" : "down"}" title="${d > 0 ? "+" : ""}${d} leechers in the last hour">${d > 0 ? "▲" : "▼"}${Math.abs(d)}</span>`;
+}
+const swarmHTML = it => `<b>${it.leechers}</b>/${it.seeders}${trendHTML(it)}`;
+function ratioTags(it) {
+  if (S.view !== "ratio") return "";
+  const busy = S.downloading.has(it.id);
+  return `<span class="tag swarm${staleCls(it)}"${staleTip(it)} title="Leechers / seeders">${it.leechers} leech · ${it.seeders} seed${trendHTML(it)}</span>`
+    + `<button type="button" class="dl" data-dl="${it.id}" ${busy ? "disabled" : ""}>${busy ? "Downloading…" : "Download"}</button>`;
+}
 // Counts older than this are dimmed: background refreshing keeps New and Top newer.
 const STALE_S = 5 * 3600;
 let lastLoad = 0; // when the list was last loaded, for the reload every few minutes
@@ -259,7 +285,7 @@ function rowHTML(it, byDay) {
   ${poster(it)}
   <div class="meta"><div class="title" title="${esc(it.title)}">${esc(clean(it.title))}</div><div class="tags">${tags(it)}</div></div>
   <div class="num">${fmtSize(it.size_bytes)}<small>${it.files} file${it.files === 1 ? "" : "s"}</small></div>
-  <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}${key ? staleCls(it) : ""}"${key ? staleTip(it) : ` title="Score ${it.score == null ? "none" : it.score.toPrecision(3)}"`}>${key ? it[key] : `#${S.pos?.get(it.id) ?? ""}`}</div>
+  <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}${key ? staleCls(it) : ""}"${key ? staleTip(it) : ` title="Score ${it.score == null ? "none" : it.score.toPrecision(3)}"`}>${key ? it[key] : S.view === "ratio" ? swarmHTML(it) : `#${S.pos?.get(it.id) ?? ""}`}</div>
   <div class="time c-time">${byDay ? fmtTime(it.uploaded_at) : fmtAgo(it.uploaded_at)}</div></div>`;
 }
 // Upload age in a few characters: hours on the first day, then days.
@@ -270,14 +296,14 @@ function ageShort(t) {
 function cardHTML(it) {
   return `<div class="card${S.focus === it.id ? " focus" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option">
   ${poster(it)}<i class="flag"></i><label class="selbox"><input class="sel" type="checkbox" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
-  <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${it.seeders} seeding</span><span title="Uploaded ${fmtWhen(it.uploaded_at)}">${ageShort(it.uploaded_at)}</span></div></div>`;
+  <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${S.view === "ratio" ? `${it.leechers} leech · ${it.seeders} seed` : `${it.seeders} seeding`}</span><span title="Uploaded ${fmtWhen(it.uploaded_at)}">${ageShort(it.uploaded_at)}</span></div></div>`;
 }
 let shown = [];
 function render() {
   const gs = groups(); shown = gs; flat = gs.flatMap(g => g.items);
   if (S.focus && !flat.some(i => i.id === S.focus)) S.focus = null;
   if (!S.focus && flat.length) S.focus = flat[0].id;
-  const byDay = S.sort === "new" && S.view !== "top";
+  const byDay = S.sort === "new" && !ownOrder();
   const keepBanner = $(".banner");
   if (!flat.length) {
     const total = S.summary?.counts.total ?? 0;
@@ -288,6 +314,7 @@ function render() {
     else if (S.view === "top") msg = TOP.busy ? `<h3>Reading the tracker…</h3><p>Loading the ${TOP_PAGES} most seeded pages, a few seconds apart.</p>`
       : S.summary?.top?.fetched_at && !TOP.msg ? `<h3>All caught up</h3><p>Every torrent on the tracker's most seeded pages is marked.</p>`
       : `<h3>Nothing in Most seeded yet</h3><p>${esc(TOP.msg || "Open this list again to read it from the tracker.")}</p><button data-act="top">Read it now</button>`;
+    else if (S.view === "ratio") msg = `<h3>Nothing worth grabbing right now</h3><p>Ratio holds unmarked uploads from the last ${RATIO_HOURS} hours with at least one leecher for every two seeders. ${ratioWatchText()}</p>`;
     else if (!total) msg = `<h3>No torrents yet</h3><p>Sync to fetch the latest uploads from tracker.</p><button data-act="sync">Sync now</button>`;
     else if (S.view === "new") msg = olderNew()
       ? `<h3>All caught up ${rangeText()}</h3>${tallyHTML()}${ACTIVITY}${backlogHTML()}<button data-act="sync" class="ghost">Sync now</button>`
@@ -303,7 +330,7 @@ function render() {
     setHTML(main, head + gs.map(g => {
       const nNew = g.items.filter(i => !i.mark).length;
       return `<section class="group" data-g="${g.key}"><div class="ghead"><h3>${esc(g.label)}</h3>
-      <span class="sub">${plural(g.items.length, "torrent")}${nNew && S.view !== "new" ? `, <b>${nNew} new</b>` : ""}</span>
+      <span class="sub">${plural(g.items.length, "torrent")}${nNew && S.view !== "new" && S.view !== "ratio" ? `, <b>${nNew} new</b>` : ""}${g.sub ? ` · ${esc(g.sub)}` : ""}</span>
       <span class="act">${bulkable() && nNew ? bulkButton(g.key, nNew) : ""}</span></div>
       ${S.grid ? `<div class="cards" role="listbox">${g.items.map(cardHTML).join("")}</div>` : `<div role="listbox">${g.items.map(it => rowHTML(it, byDay)).join("")}</div>`}</section>`;
     }).join(""));
@@ -322,7 +349,7 @@ function render() {
 }
 function renderNav() {
   const c = S.summary?.counts;
-  const n = k => !c ? "" : k === "new" ? c.new : k === "all" ? c.total : k === "top" ? S.summary.top?.count || "" : c[k];
+  const n = k => !c ? "" : k === "new" ? c.new : k === "all" ? c.total : k === "top" ? S.summary.top?.count || "" : k === "ratio" ? S.summary.ratio?.count || "" : c[k];
   const [, label, col] = VIEWS.find(v => v[0] === S.view);
   $("#railBtn").innerHTML = `<i class="dot" style="background:${col}"></i>${label}<span class="n">${n(S.view)}</span>`;
   $("#views").innerHTML = "<h2>Lists</h2>" + VIEWS.map(([k, l, col]) => `<button data-view="${k}" aria-current="${S.view === k}" style="--c:${col}"><i class="dot"></i>${l}<span class="n">${n(k)}</span></button>`).join("");
@@ -555,10 +582,15 @@ function closeDrawer() {
   if (inside) main.focus({preventScroll: true});
 }
 
+// The Ratio list's own Download buttons follow the download without redrawing the list.
+function dlButtons(id) {
+  const busy = S.downloading.has(id);
+  for (const b of main.querySelectorAll(`[data-dl="${id}"]`)) { b.disabled = busy; b.textContent = busy ? "Downloading…" : "Download"; }
+}
 async function download(id) {
   // Each torrent has its own button; the server queues their tracker requests.
   if (S.downloading.has(id)) return;
-  S.downloading.add(id); if (S.drawer === id) renderDrawer();
+  S.downloading.add(id); if (S.drawer === id) renderDrawer(); dlButtons(id);
   try {
     const res = await fetch(`/api/torrents/${id}/download`);
     if (!res.ok) throw new Error(plainError((await res.json().catch(() => ({}))).error || res.statusText));
@@ -573,7 +605,7 @@ async function download(id) {
   } catch (e) {
     toast(`Download failed. ${e.message}`, false);
   } finally {
-    S.downloading.delete(id); if (S.drawer === id) renderDrawer();
+    S.downloading.delete(id); if (S.drawer === id) renderDrawer(); dlButtons(id);
   }
 }
 
@@ -1918,14 +1950,17 @@ async function doSync() {
 }
 // Background refreshing changes counts on the server: pick them up every few minutes
 // while bbt is on screen. Swipe and review keep their own queue, so only the status updates.
-const RELOAD_MS = 5 * 60 * 1000;
+// The Ratio list is live: bbt reads the newest pages every few minutes, so check bbt
+// (not the tracker) every 15 seconds.
+const RELOAD_MS = 5 * 60 * 1000, RATIO_RELOAD_MS = 15 * 1000;
 function reloadIfDue() {
-  if (document.visibilityState !== "visible" || S.syncing || Date.now() - lastLoad < RELOAD_MS) return;
+  const every = S.view === "ratio" ? RATIO_RELOAD_MS : RELOAD_MS;
+  if (document.visibilityState !== "visible" || S.syncing || Date.now() - lastLoad < every) return;
   lastLoad = Date.now();
   if (SW.open || IR.open || document.activeElement?.matches("input, textarea, select")) refreshSummary();
   else loadKeepingPlace();
 }
-setInterval(reloadIfDue, 30 * 1000);
+setInterval(reloadIfDue, 5 * 1000);
 document.addEventListener("visibilitychange", reloadIfDue);
 async function maybeSyncOnOpen() {
   if (localStorage.getItem("bbt_sync_on_open") !== "1") return; // off unless turned on
@@ -1946,6 +1981,7 @@ main.addEventListener("click", e => {
   if (e.target.closest("[data-act=allcats]")) { S.cats = new Set(Object.keys(CATS).map(Number)); saveCats(); return load(); }
   if (e.target.closest("[data-act=older]")) { O.error = false; return loadOlder(); }
   const bulk = e.target.closest("[data-bulk]"); if (bulk) return bulkViewed(bulk.dataset.bulk);
+  const dl = e.target.closest("[data-dl]"); if (dl) { const id = +dl.dataset.dl; download(id); return; }
   const r = e.target.closest("[data-id]"); if (!r) return;
   if (e.target.matches(".selbox")) return; // the label forwards its click to the checkbox
   const id = +r.dataset.id;

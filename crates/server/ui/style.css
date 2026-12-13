@@ -1,7 +1,7 @@
 :root{
   --ink:#1B1622; --panel:#251E2E; --raise:#2F2639; --line:#3A3046;
   --text:#EEE7F3; --muted:#A79BB4; --faint:#8E839B; /* faint: 4.5:1 on panel, 5:1 on ink */
-  --new:#E2557A; --top:#F08A4B; --viewed:#B7ABC4; --watch:#E8B04B; --get:#4FB3A9; --got:#8BC66E;
+  --new:#E2557A; --ratio:#6FA8F0; --top:#F08A4B; --viewed:#B7ABC4; --watch:#E8B04B; --get:#4FB3A9; --got:#8BC66E;
   --focus:#F2D3E0;
   --r-s:4px; --r-m:8px;
   --row:76px;
@@ -105,6 +105,13 @@ main.mixed .row[data-state=viewed] .title{color:var(--muted)}
 .tags{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted);min-width:0}
 .tag{padding:0 6px;border-radius:3px;background:var(--line);color:var(--text);font-size:11px;line-height:18px;white-space:nowrap}
 .tag.free{background:#3B5A2C;color:#CFF0BC}
+/* Ratio list: leechers / seeders with their trend, and a Download button on each row */
+.tag.swarm{display:none;background:#1F2F45;color:#CFE2FA;font-variant-numeric:tabular-nums}
+.trend{margin-left:4px;font-size:.9em}.trend.up{color:#8BC66E}.trend.down{color:#E2557A}
+.c-stat b{color:var(--ratio);font-weight:600}
+.dl{font:inherit;font-size:12px;padding:2px 10px;border-radius:999px;border:1px solid var(--ratio);background:transparent;color:var(--ratio);cursor:pointer}
+.dl:hover:not(:disabled){background:var(--ratio);color:#14101A}
+.dl:disabled{opacity:.6;cursor:default}
 .tag.sticky{background:#4A2E3A;color:#F6C2D3}
 .tag.state{background:none;border:1px solid var(--state);color:var(--state)}
 .num{text-align:right;font-size:13px}
@@ -306,6 +313,7 @@ dialog .foot button{border:1px solid var(--line);background:var(--raise);border-
   .row,.colhead{grid-template-columns:4px 44px minmax(0,1fr) 64px;padding-right:12px}
   .colhead>span:nth-child(2){display:none}
   .row>.c-stat,.row>.c-time,.colhead>.c-stat,.colhead>.c-time,.row .selbox{display:none}
+  .tag.swarm{display:inline}/* the Leech/seed column is hidden here */
   .bins{grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
   .bin .lbl{font-size:11px;text-align:center;line-height:1.2}.bin .count{font-size:18px}
   .bin{grid-template-columns:1fr;grid-template-areas:"k" "l" "c";justify-items:center;padding:6px;gap:2px}
