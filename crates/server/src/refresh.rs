@@ -438,6 +438,9 @@ async fn pass_page(
     pass.step(&page, now)?;
     store.upsert_torrents(&page.torrents, now)?;
     save_pass(store, &pass)?;
+    if pass.finished_at.is_some() {
+        store.thin_snapshots(now)?;
+    }
     Ok(Some(pass))
 }
 

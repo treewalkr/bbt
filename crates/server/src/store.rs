@@ -106,8 +106,47 @@ CREATE TABLE top_seeded (
 );
 ";
 
+/// Counts over time, for trends and for judging ranking models with only what was
+/// known at the time. A row is written when a torrent's counts change; upgrading
+/// starts the history with the counts each torrent has now.
+const SCHEMA_V9: &str = "
+CREATE TABLE snapshots (
+    torrent_id INTEGER NOT NULL,
+    at         INTEGER NOT NULL,
+    seeders    INTEGER NOT NULL,
+    leechers   INTEGER NOT NULL,
+    snatched   INTEGER NOT NULL,
+    PRIMARY KEY (torrent_id, at)
+) WITHOUT ROWID;
+INSERT INTO snapshots (torrent_id, at, seeders, leechers, snatched)
+    SELECT id, stats_at, seeders, leechers, snatched FROM torrents WHERE stats_at IS NOT NULL;
+";
+
+/// Snapshots older than this are thinned to the last one of each day.
+pub const SNAPSHOT_FULL_DAYS: i64 = 45;
+
+/// Record a torrent's counts at `at`, unless they are the same as its last snapshot.
+const SNAPSHOT_SQL: &str = "
+INSERT INTO snapshots (torrent_id, at, seeders, leechers, snatched)
+SELECT ?1, ?2, ?3, ?4, ?5
+WHERE NOT EXISTS (
+    SELECT 1 FROM (SELECT seeders, leechers, snatched FROM snapshots
+                   WHERE torrent_id = ?1 ORDER BY at DESC LIMIT 1) last
+    WHERE last.seeders = ?3 AND last.leechers = ?4 AND last.snatched = ?5)
+ON CONFLICT (torrent_id, at) DO UPDATE SET seeders = excluded.seeders,
+    leechers = excluded.leechers, snatched = excluded.snatched";
+
 pub struct Store {
     pub(crate) conn: Connection,
+}
+
+/// A torrent's counts as read at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot {
+    pub at: i64,
+    pub seeders: u32,
+    pub leechers: u32,
+    pub snatched: u32,
 }
 
 /// Summary of a finished sync run.
@@ -181,6 +220,12 @@ impl Store {
             conn.execute_batch(SCHEMA_V8)?;
             conn.pragma_update(None, "user_version", 8)?;
         }
+        if version < 9 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_V9)?;
+            tx.pragma_update(None, "user_version", 9)?;
+            tx.commit()?;
+        }
         Ok(Self { conn })
     }
 
@@ -202,6 +247,7 @@ impl Store {
                  WHERE id=?1",
             )?;
             let mut release = tx.prepare_cached("UPDATE torrents SET release=?2 WHERE id=?1")?;
+            let mut snapshot = tx.prepare_cached(SNAPSHOT_SQL)?;
             for t in torrents {
                 let inserted = insert.execute(params![
                     t.id,
@@ -241,6 +287,7 @@ impl Store {
                     ])?;
                 }
                 release.execute(params![t.id, release_code(&t.title)])?;
+                snapshot.execute(params![t.id, now, t.seeders, t.leechers, t.snatched])?;
             }
         }
         tx.commit()?;
@@ -265,7 +312,52 @@ impl Store {
             "UPDATE torrents SET seeders=?2, leechers=?3, snatched=?4, stats_at=?5 WHERE id=?1",
             params![id, c.seeders, c.leechers, c.snatched, now],
         )?;
+        self.conn.execute(
+            SNAPSHOT_SQL,
+            params![id, now, c.seeders, c.leechers, c.snatched],
+        )?;
         Ok(())
+    }
+
+    /// Keep only the last snapshot of each day for snapshots older than
+    /// `SNAPSHOT_FULL_DAYS`. Returns how many were removed.
+    pub fn thin_snapshots(&self, now: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM snapshots AS s
+             WHERE s.at < ?1 AND EXISTS (
+                 SELECT 1 FROM snapshots n WHERE n.torrent_id = s.torrent_id
+                     AND n.at > s.at AND n.at / 86400 = s.at / 86400)",
+            [now - SNAPSHOT_FULL_DAYS * 86_400],
+        )?)
+    }
+
+    /// Every snapshot of these torrents at or before `until`, oldest first.
+    pub fn snapshots(
+        &self,
+        ids: &[u64],
+        until: i64,
+    ) -> Result<std::collections::HashMap<u64, Vec<Snapshot>>> {
+        let mut out: std::collections::HashMap<u64, Vec<Snapshot>> = Default::default();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT at, seeders, leechers, snatched FROM snapshots
+             WHERE torrent_id = ?1 AND at <= ?2 ORDER BY at",
+        )?;
+        for &id in ids {
+            let rows = stmt
+                .query_map(params![id, until], |r| {
+                    Ok(Snapshot {
+                        at: r.get(0)?,
+                        seeders: r.get(1)?,
+                        leechers: r.get(2)?,
+                        snatched: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !rows.is_empty() {
+                out.insert(id, rows);
+            }
+        }
+        Ok(out)
     }
 
     /// When the torrent's counts were last read, if it is known.
@@ -479,6 +571,59 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state, "viewed");
+    }
+
+    #[test]
+    fn snapshots_record_only_changed_counts() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.upsert_torrents(&[torrent(1, 5), torrent(2, 1)], 100)
+            .unwrap();
+        s.upsert_torrents(&[torrent(1, 5), torrent(2, 2)], 200)
+            .unwrap();
+        s.save_counts(
+            1,
+            &Counts {
+                seeders: 8,
+                leechers: 1,
+                snatched: 3,
+            },
+            300,
+        )
+        .unwrap();
+        let snaps = s.snapshots(&[1, 2, 3], 1_000).unwrap();
+        let at = |id| {
+            snaps[&id]
+                .iter()
+                .map(|x| (x.at, x.seeders))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(1), [(100, 5), (300, 8)], "unchanged at 200: no row");
+        assert_eq!(at(2), [(100, 1), (200, 2)]);
+        assert!(!snaps.contains_key(&3));
+        assert_eq!(
+            s.snapshots(&[1], 250).unwrap()[&1].len(),
+            1,
+            "only up to `until`"
+        );
+    }
+
+    #[test]
+    fn thins_old_snapshots_to_one_a_day() {
+        let mut s = Store::open_in_memory().unwrap();
+        let day = 86_400;
+        for (i, at) in [day + 10, day + 20, day + 30, 2 * day + 5]
+            .into_iter()
+            .enumerate()
+        {
+            s.upsert_torrents(&[torrent(1, i as u32)], at).unwrap();
+        }
+        let now = 2 * day + SNAPSHOT_FULL_DAYS * day + 1;
+        assert_eq!(s.thin_snapshots(now).unwrap(), 2);
+        let left: Vec<i64> = s.snapshots(&[1], now).unwrap()[&1]
+            .iter()
+            .map(|x| x.at)
+            .collect();
+        assert_eq!(left, [day + 30, 2 * day + 5]);
     }
 
     #[test]
