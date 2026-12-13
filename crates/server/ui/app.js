@@ -196,6 +196,7 @@ async function load() {
     const [sum, list] = await Promise.all([api("GET", `/api/summary?from=${cutoff()}`), api("GET", `/api/torrents?${listQuery()}`)]);
     if (seq !== S.loadSeq) return;
     S.summary = sum; S.items = list.torrents;
+    S.pos = new Map(S.items.map((it, i) => [it.id, i + 1])); // places, for ranked sorts
     banner(null);
     render();
   } catch (e) {
@@ -242,7 +243,9 @@ const stateOf = it => it.mark ?? "new";
 const stateAttr = it => ({viewed:"viewed", view_later:"watch", download_later:"get", downloaded:"got", new:"new"})[stateOf(it)];
 // One number column, and it follows the sort: seeders by default, else what you sorted by.
 const STATS = {seed:["Seeds", "seeders"], leech:["Leech", "leechers"], snatch:["Snatched", "snatched"]};
-const stat = () => S.view === "top" ? STATS.seed : STATS[S.sort] ?? STATS.seed;
+// Sorted by a ranking model, the number column shows each torrent's place.
+const ranked = () => S.view !== "top" && S.sort.startsWith("rank:");
+const stat = () => S.view === "top" ? STATS.seed : ranked() ? ["Rank", null] : STATS[S.sort] ?? STATS.seed;
 // Counts older than this are dimmed: background refreshing keeps New and Top newer.
 const STALE_S = 5 * 3600;
 let lastLoad = 0; // when the list was last loaded, for the reload every few minutes
@@ -256,7 +259,7 @@ function rowHTML(it, byDay) {
   ${poster(it)}
   <div class="meta"><div class="title" title="${esc(it.title)}">${esc(clean(it.title))}</div><div class="tags">${tags(it)}</div></div>
   <div class="num">${fmtSize(it.size_bytes)}<small>${it.files} file${it.files === 1 ? "" : "s"}</small></div>
-  <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}${staleCls(it)}"${staleTip(it)}>${it[key]}</div>
+  <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}${key ? staleCls(it) : ""}"${key ? staleTip(it) : ` title="Score ${it.score == null ? "none" : it.score.toPrecision(3)}"`}>${key ? it[key] : `#${S.pos?.get(it.id) ?? ""}`}</div>
   <div class="time c-time">${byDay ? fmtTime(it.uploaded_at) : fmtAgo(it.uploaded_at)}</div></div>`;
 }
 // Upload age in a few characters: hours on the first day, then days.
@@ -1305,6 +1308,39 @@ $("#vSwipe").onclick = openSwipe;
 $("#syncBtn").onclick = doSync;
 $("#helpBtn").onclick = () => $("#help").showModal();
 $("#setBtn").onclick = () => $("#settings").showModal();
+
+/* ===== ranking models ===== */
+async function loadModels() {
+  try {
+    const {models} = await api("GET", "/api/rank/models");
+    $("#sortRanked").innerHTML = models.map(m => `<option value="rank:${esc(m.name)}" title="${esc(m.about)}">${esc(m.label)}</option>`).join("");
+  } catch { /* the usual sorts still work */ }
+}
+const rrPct = v => v == null ? "–" : `${Math.round(v * 100)}%`;
+const rrNum = v => v == null ? "–" : v.toFixed(2);
+function rrSection(sec, top) {
+  const rows = [...sec.rows].sort((a, b) => (b.pairwise ?? -1) - (a.pairwise ?? -1));
+  const best = Math.max(...rows.filter(r => !r.baseline).map(r => r.pairwise ?? -1));
+  const body = !sec.marks ? `<p>Nothing to compare yet.</p>` : `<div class="rr-wrap"><table class="rr">
+    <thead><tr><th>Model</th><th title="Share of your marks' weight that landed in the model's top ${Math.round(top * 100)}%. Random is about ${Math.round(top * 100)}%.">Top ${Math.round(top * 100)}%</th><th title="How often a torrent you wanted more was ranked above one you wanted less. Random is 0.50.">Pairwise</th><th title="Share of torrents the model could score.">Scored</th></tr></thead>
+    <tbody>${rows.map(r => `<tr class="${r.baseline ? "base" : ""}"><td>${esc(r.label)}${r.baseline ? " (baseline)" : ""}<small>${esc(r.about)}</small></td>
+      <td>${rrPct(r.top)}</td>
+      <td class="${!r.baseline && r.pairwise === best && best > 0.5 ? "best" : ""}">${r.pairwise == null ? "–" : `<i class="bar" style="width:${Math.round(Math.max(0, r.pairwise - 0.5) * 120)}px"></i>${rrNum(r.pairwise)}`}</td>
+      <td>${rrPct(r.coverage)}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<section class="rr-sec"><h4><span>${esc(sec.title)}</span><span>${plural(sec.marks, "mark")}, ${sec.key === "live" ? plural(sec.groups, "mark event") : plural(sec.groups, "upload day")}</span></h4><p>${esc(sec.note)}</p>${body}</section>`;
+}
+async function showRankReport() {
+  const body = $("#rankBody"), days = $("#rankDays").value;
+  body.innerHTML = `<p class="hint">Loading…</p>`;
+  if (!$("#rankReport").open) $("#rankReport").showModal();
+  try {
+    const r = await api("GET", `/api/rank/report${days ? `?days=${days}` : ""}`);
+    body.innerHTML = r.sections.map(s => rrSection(s, r.top_share)).join("")
+      + `<p class="hint">Marks count Viewed 0, View later 1, Download later 2, Downloaded 3. Torrents marked Viewed more than 20 at a time are left out. A model is only better than the baselines when it beats them in Live and in the honest backtest.</p>`;
+  } catch (e) { body.innerHTML = `<p class="err">Couldn't load the report. ${esc(e.message)}</p>`; }
+}
+$("#rankBtn").onclick = () => { $("#settings").close(); showRankReport(); };
+$("#rankDays").onchange = showRankReport;
 $("#undoBtn").onclick = undo;
 $("#sOpen").onchange = e => localStorage.setItem("bbt_sync_on_open", e.target.checked ? "1" : "0");
 $("#sSticky").onchange = e => { S.sticky = e.target.checked; localStorage.setItem("bbt_sticky", S.sticky ? "1" : "0"); load(); };
@@ -1451,6 +1487,7 @@ $("#help").addEventListener("close", () => { stopCapture(); kbMsg("Click a key t
   setHideTitles(localStorage.getItem("bbt_hide_titles") === "1");
   $("#sHide").checked = localStorage.getItem("bbt_hide_titles") === "1";
   $("#from").max = dayKey(nowSec());
+  await loadModels();
   const sort = localStorage.getItem("bbt_sort"), range = localStorage.getItem("bbt_range");
   if (sort && $(`#sort option[value="${sort}"]`)) S.sort = $("#sort").value = sort;
   if (range && $(`#range option[value="${range}"]`)) S.range = $("#range").value = range;

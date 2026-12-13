@@ -76,6 +76,27 @@ While the server runs, it keeps counts fresh a list page (50 torrents) at a time
 
 At most 2 requests a minute (`BBT_REFRESH_PER_MIN`, 1 to 5), nothing from 02:00 to 08:00 (`BBT_QUIET_HOURS`), and a pass never reads past the range bbt already has every upload of. A captcha, a login problem, unread mail or any page bbt doesn't recognise stops it until you press **Resume** under the sync button; a network error only waits 5 minutes. `BBT_REFRESH=off` turns it off.
 
+## Ranking models
+
+**Sort › Ranked** orders a list by a model instead of one count; the number column then shows each torrent's place. The models live in `crates/server/src/rank.rs`; a new one is one scoring function plus a line in `MODELS`.
+
+| Model | Score |
+|---|---|
+| Hot | (seeders + 2 × leechers) / (hours since upload + 2)^1.5 |
+| Demand | (snatched + 20) / (days since upload + 2) |
+| Trending | new snatches, plus half the new leechers, per hour over the last day; needs two saved readings |
+| Best grab | Hot × 1.5 when free × a bonus when leechers outnumber seeders, ÷ (1 + GB)^0.3 |
+| Your taste | how keen you were on torrents with the same uploader, category and size band |
+| Your taste × Hot | both multiplied |
+
+Each is judged against your marks: Viewed 0, View later 1, Download later 2, Downloaded 3, with torrents marked Viewed more than 20 at a time left out. **Settings › Ranking** (or `cargo run -p bbt-server -- evaluate [--days N]`) shows three comparisons, each with Newest and Most seeders as baselines:
+
+- **Live**: when you mark a torrent, every model's place for it among the last 14 days' unmarked torrents is saved, so nothing is judged with hindsight.
+- **Backtest, honest**: each upload day's marked torrents, ranked with the counts bbt had saved before you started on them. bbt saves a torrent's counts whenever they change, so this fills in over the coming weeks.
+- **Backtest, hindsight**: the same with today's counts. Available at once, but it flatters models that use counts.
+
+Each shows the share of your marks' weight in the model's top 10% (random is about 10%) and how often a torrent you wanted more was ranked above one you wanted less (random is 0.50). Your taste only ever learns from marks made before the ones it is judged on.
+
 `cargo run -p bbt-server -- sync [--max-pages N]` runs one sync from the terminal.
 
 ## Commit hooks

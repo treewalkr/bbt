@@ -65,6 +65,8 @@ pub enum Sort {
     Leechers,
     Size,
     Rating,
+    /// A ranking model from `rank::MODELS`, by name.
+    Model(&'static str),
 }
 
 impl Sort {
@@ -76,7 +78,7 @@ impl Sort {
             "leech" => Sort::Leechers,
             "size" => Sort::Size,
             "rating" => Sort::Rating,
-            _ => return None,
+            m => Sort::Model(crate::rank::model(m.strip_prefix("rank:")?)?.name),
         })
     }
 
@@ -88,6 +90,8 @@ impl Sort {
             Sort::Leechers => "t.leechers DESC, t.uploaded_at DESC",
             Sort::Size => "t.size_bytes DESC, t.uploaded_at DESC",
             Sort::Rating => "r.stars IS NULL, r.stars DESC, t.uploaded_at DESC",
+            // Scored in Rust after the query; see `rank_rows`.
+            Sort::Model(_) => "t.uploaded_at DESC",
         }
     }
 }
@@ -132,6 +136,9 @@ pub struct TorrentRow {
     pub rating: Option<u8>,
     /// Release code from the title, like `MIDA-859`.
     pub release: Option<String>,
+    /// The ranking model's score, when the list is sorted by one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
     /// Other uploads of the same release, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<OtherUpload>,
@@ -223,14 +230,55 @@ impl Store {
         } else {
             f.limit.min(MAX_LIMIT)
         };
-        args.push(Box::new(limit));
+        // A model ranks everything that matches; the limit applies after.
+        let model = match (f.view, f.sort) {
+            (View::Top, _) => None,
+            (_, Sort::Model(name)) => crate::rank::model(name),
+            _ => None,
+        };
+        args.push(Box::new(if model.is_some() { u32::MAX } else { limit }));
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt
             .query_map(params_from_iter(args.iter()), row_to_torrent)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(m) = model {
+            self.rank_rows(&mut rows, m, chrono::Utc::now().timestamp())?;
+            rows.truncate(limit as usize);
+        }
         self.attach_others(&mut rows)?;
         Ok(rows)
+    }
+
+    /// Score every row with `m` (counts as they are now, taste from all your marks) and
+    /// sort best first; rows the model can't score go last, newest first.
+    fn rank_rows(&self, rows: &mut [TorrentRow], m: &crate::rank::Model, now: i64) -> Result<()> {
+        use crate::rank::{Ctx, Item, key};
+        let oldest = rows.iter().map(|r| r.uploaded_at).min().unwrap_or(now);
+        let history = self.snapshots_for_uploads(oldest, now)?;
+        let marks = crate::evaluate::marked(self, None)?;
+        let taste = crate::evaluate::taste_before(&marks, now + 1);
+        let ctx = Ctx {
+            now,
+            history: &history,
+            taste: &taste,
+        };
+        for r in rows.iter_mut() {
+            let it = Item {
+                id: r.id,
+                uploaded_at: r.uploaded_at,
+                seeders: r.seeders,
+                leechers: r.leechers,
+                snatched: r.snatched,
+                size_bytes: r.size_bytes,
+                free: r.free.is_some(),
+                category: r.category,
+                uploader: r.uploader.clone(),
+            };
+            r.score = (m.score)(&it, &ctx);
+        }
+        rows.sort_by(|a, b| key(b.score).total_cmp(&key(a.score)));
+        Ok(())
     }
 
     /// Fill `others` from every torrent sharing a release code with another.
@@ -495,6 +543,7 @@ fn row_to_torrent(r: &Row) -> rusqlite::Result<TorrentRow> {
         mark: state.as_deref().and_then(Mark::parse),
         rating: r.get(18)?,
         release: r.get(19)?,
+        score: None,
         others: Vec::new(),
     })
 }
@@ -635,6 +684,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ids(&s.list_torrents(&by_seed).unwrap()), [2, 1]);
+        // A model ranks every match before the limit: seeders 2 > 1 > 3, newest is 3.
+        let by_model = Filter {
+            sort: Sort::Model("seeders"),
+            limit: 2,
+            ..Default::default()
+        };
+        let rows = s.list_torrents(&by_model).unwrap();
+        assert_eq!(ids(&rows), [2, 1]);
+        assert!(rows[0].score.unwrap() > rows[1].score.unwrap());
     }
 
     #[test]
@@ -785,5 +843,8 @@ mod tests {
         );
         assert_eq!(View::parse("nope"), None);
         assert_eq!(Sort::parse("snatch"), Some(Sort::Snatched));
+        assert_eq!(Sort::parse("rank:hot"), Some(Sort::Model("hot")));
+        assert_eq!(Sort::parse("rank:nope"), None);
+        assert_eq!(Sort::parse("hot"), None);
     }
 }

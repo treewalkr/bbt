@@ -57,7 +57,7 @@
   </div>
   <div class="tg" role="group" aria-label="Order and layout">
   <label class="field">Sort
-    <select id="sort"><option value="new">Newest</option><option value="seed">Most seeders</option><option value="snatch">Most snatched</option><option value="leech">Most leechers</option><option value="size">Largest</option><option value="rating">Highest rated</option></select>
+    <select id="sort"><option value="new">Newest</option><option value="seed">Most seeders</option><option value="snatch">Most snatched</option><option value="leech">Most leechers</option><option value="size">Largest</option><option value="rating">Highest rated</option><optgroup label="Ranked" id="sortRanked"></optgroup></select>
   </label>
   <div class="seg" role="group" aria-label="Layout"><button id="vList" aria-pressed="true">List</button><button id="vGrid" aria-pressed="false">Posters</button><button id="vSwipe" aria-pressed="false">Swipe</button></div>
   </div>
@@ -196,11 +196,25 @@
     <select id="sBuffer"><option value="0">None</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select>
     <span class="hint">Screenshots for the next cards load while you look at this one. Each card asks the tracker for one page, one at a time, 3 seconds apart, and never again once saved. None asks only for a card you stay on.</span>
   </div>
+  <h4>Ranking</h4>
+  <div class="set">
+    <span>Compare ranking models</span><button type="button" id="rankBtn">Open report</button>
+    <span class="hint">How well each model under Sort › Ranked puts what you kept above what you passed, measured against your own marks.</span>
+  </div>
   <h4 class="kbd-only">Keyboard</h4>
   <div class="set kbd-only">
     <label for="sKeys">Single-key shortcuts</label><input id="sKeys" type="checkbox">
     <span class="hint">To change a key, click ? at the top right, then click the key. Turn off if speech input or a screen reader sends stray keys; arrows, Enter and Esc keep working.</span>
   </div>
+  <form method="dialog" class="foot"><button>Done</button></form>
+</dialog>
+
+<dialog id="rankReport" class="wide" aria-labelledby="rankTitle">
+  <h3 id="rankTitle">Ranking models</h3>
+  <div class="rr-head">
+    <label>Marks from <select id="rankDays"><option value="">all time</option><option value="7">the last 7 days</option><option value="30">the last 30 days</option></select></label>
+  </div>
+  <div id="rankBody"><p class="hint">Loading…</p></div>
   <form method="dialog" class="foot"><button>Done</button></form>
 </dialog>
 

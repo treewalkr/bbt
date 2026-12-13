@@ -44,14 +44,14 @@ pub const MODELS: &[Model] = &[
     Model {
         name: "newest",
         label: "Newest",
-        about: "Upload time (baseline)",
+        about: "Upload time",
         score: newest,
         baseline: true,
     },
     Model {
         name: "seeders",
         label: "Most seeders",
-        about: "Seeders now (baseline)",
+        about: "Seeders now",
         score: seeders,
         baseline: true,
     },

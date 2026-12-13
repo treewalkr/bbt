@@ -209,6 +209,21 @@ body:has(.drawer.open) .bin .count{font-size:18px}
 .toast button{border:0;background:none;font-weight:600;text-decoration:underline;color:var(--ink)}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:22px;width:min(520px,92vw)}
 dialog::backdrop{background:#0008}
+dialog.wide{width:min(760px,94vw)}
+/* Ranking report */
+.rr-head{display:flex;justify-content:flex-end;font-size:13px;color:var(--muted)}
+.rr-head select{margin-left:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:var(--r-s);padding:4px 8px}
+.rr-sec h4{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.rr-sec p{margin:0 0 8px;font-size:12px;color:var(--faint)}
+.rr-wrap{overflow-x:auto}
+.rr{width:100%;border-collapse:collapse;font-size:13px}
+.rr th{font-weight:500;font-size:11px;color:var(--faint);text-align:right;padding:4px 8px;border-bottom:1px solid var(--line)}
+.rr td{padding:5px 8px;text-align:right;font-variant-numeric:tabular-nums;border-bottom:1px solid var(--line)}
+.rr th:first-child,.rr td:first-child{text-align:left}
+.rr td small{display:block;color:var(--faint);font-size:11px}
+.rr tr.base td{color:var(--muted)}
+.rr .bar{display:inline-block;height:6px;border-radius:3px;background:var(--new);vertical-align:middle;margin-right:6px}
+.rr .best{color:var(--got);font-weight:600}
 dialog h3{margin:0 0 14px;font-family:"Bricolage Grotesque";font-size:24px}
 dialog h4{margin:18px 0 8px;font-size:13px;color:var(--muted);font-weight:500}
 #help{width:min(720px,94vw)}
