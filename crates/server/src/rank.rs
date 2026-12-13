@@ -14,7 +14,8 @@ pub struct Item {
     pub leechers: u32,
     pub snatched: u32,
     pub size_bytes: u64,
-    pub free: bool,
+    /// Share of the download the tracker doesn't count: 1.0 for `100%` free, 0 for none.
+    pub free: f64,
     pub category: u16,
     pub uploader: Option<String>,
 }
@@ -84,6 +85,13 @@ pub const MODELS: &[Model] = &[
         baseline: false,
     },
     Model {
+        name: "ratio",
+        label: "Ratio builder",
+        about: "Leechers per seeder and leechers joining, in the first hours, raised when free",
+        score: ratio,
+        baseline: false,
+    },
+    Model {
         name: "taste",
         label: "Your taste",
         about: "How you marked torrents from the same uploader, category and size",
@@ -149,10 +157,70 @@ fn trending(it: &Item, ctx: &Ctx) -> Option<f64> {
 }
 
 fn value(it: &Item, ctx: &Ctx) -> Option<f64> {
-    let free = if it.free { 1.5 } else { 1.0 };
+    let free = 1.0 + 0.5 * it.free;
     let wanted = 1.0 + 0.25 * (it.leechers as f64 / (it.seeders as f64 + 1.0)).min(3.0);
     let gb = it.size_bytes as f64 / 1_073_741_824.0;
     Some(hot(it, ctx)? * free * wanted / (1.0 + gb).powf(0.3))
+}
+
+/// The tracker's free promo text (`100%`, `5%`) as the share it doesn't count.
+pub fn free_share(free: Option<&str>) -> f64 {
+    match free.map(str::trim).filter(|f| !f.is_empty()) {
+        None => 0.0,
+        Some(f) => f
+            .trim_end_matches('%')
+            .trim()
+            .parse::<f64>()
+            .map_or(1.0, |p| (p / 100.0).clamp(0.0, 1.0)),
+    }
+}
+
+/// Hours after upload when the ratio window is half closed: leechers per seeder fall
+/// from about 4 in the first hours to under 0.5 by 8 hours.
+pub const RATIO_HALF_HOURS: f64 = 4.0;
+/// Leechers per seeder below this are no chance to upload, whatever else.
+pub const RATIO_MIN_PER_SEEDER: f64 = 0.5;
+
+/// Leechers per seeder, with no seeders counted as one.
+pub fn leech_per_seed(seeders: u32, leechers: u32) -> f64 {
+    leechers as f64 / seeders.max(1) as f64
+}
+
+/// Change in leechers over the last hour or so: from the last reading at least
+/// 30 minutes old (or the first reading) to the latest. `None` with one reading.
+pub fn leech_change(snaps: &[Snapshot], now: i64) -> Option<i64> {
+    let known = &snaps[..snaps.partition_point(|s| s.at <= now)];
+    let cur = known.last()?;
+    let cut = known.partition_point(|s| s.at <= now - 1800);
+    let base = if cut > 0 { &known[cut - 1] } else { &known[0] };
+    (base.at != cur.at).then(|| cur.leechers as i64 - base.leechers as i64)
+}
+
+/// Which torrents are worth downloading to build ratio: many leechers to each seeder
+/// (an actual crowd, not one leecher), more joining, early on, free, and a size that
+/// uploads a lot but still finishes soon.
+fn ratio(it: &Item, ctx: &Ctx) -> Option<f64> {
+    if it.leechers == 0 {
+        return Some(0.0);
+    }
+    let per = leech_per_seed(it.seeders, it.leechers).min(10.0);
+    let crowd = (1.0 + it.leechers as f64).ln();
+    let fresh = 1.0 / (1.0 + (age_hours(it, ctx) / RATIO_HALF_HOURS).powi(3));
+    let joining = ctx
+        .history
+        .get(&it.id)
+        .and_then(|s| leech_change(s, ctx.now))
+        .map_or(1.0, |d| (1.0 + 0.1 * d as f64).clamp(0.5, 1.5));
+    let free = 1.0 + 0.5 * it.free;
+    let gb = it.size_bytes as f64 / 1_073_741_824.0;
+    let size = if gb < 2.0 {
+        (gb / 2.0).sqrt().max(0.3)
+    } else if gb > 20.0 {
+        (20.0 / gb).sqrt()
+    } else {
+        1.0
+    };
+    Some(per * crowd * fresh * joining * free * size)
 }
 
 fn taste(it: &Item, ctx: &Ctx) -> Option<f64> {
@@ -323,7 +391,7 @@ mod tests {
             leechers,
             snatched,
             size_bytes: 2 << 30,
-            free: false,
+            free: 0.0,
             category: 1,
             uploader: Some("a".into()),
         }
@@ -396,7 +464,7 @@ mod tests {
             assert!(
                 value(
                     &Item {
-                        free: true,
+                        free: 1.0,
                         ..base.clone()
                     },
                     c
@@ -483,5 +551,53 @@ mod tests {
             assert!(MODELS[i + 1..].iter().all(|o| o.name != m.name));
             assert!(model(m.name).is_some());
         }
+    }
+
+    #[test]
+    fn reads_free_promos_as_a_share() {
+        assert_eq!(free_share(None), 0.0);
+        assert_eq!(free_share(Some("100%")), 1.0);
+        assert_eq!(free_share(Some("5%")), 0.05);
+        assert_eq!(free_share(Some("Yes")), 1.0);
+    }
+
+    #[test]
+    fn ratio_wants_a_crowd_early_and_growing() {
+        let history = HashMap::new();
+        let taste = Taste::default();
+        let ctx = Ctx {
+            now: 100 * H,
+            history: &history,
+            taste: &taste,
+        };
+        let r = |it: Item| ratio(&it, &ctx).unwrap();
+        // Many leechers to few seeders beats the reverse; none at all scores nothing.
+        assert!(r(item(1, 1, 2, 20, 0)) > r(item(2, 1, 20, 2, 0)));
+        assert_eq!(r(item(3, 1, 2, 0, 0)), 0.0);
+        // One leecher alone is no crowd.
+        assert!(r(item(4, 1, 0, 1, 0)) < r(item(5, 1, 3, 9, 0)));
+        // The window closes: same counts at 1 hour beat 6 hours.
+        assert!(r(item(6, 1, 2, 10, 0)) > 3.0 * r(item(7, 6, 2, 10, 0)));
+        // Free beats not free.
+        let free = Item {
+            free: 1.0,
+            ..item(8, 1, 2, 10, 0)
+        };
+        assert!(r(free) > r(item(9, 1, 2, 10, 0)));
+        // Leechers joining over the last hour raise it.
+        let snap = |at: i64, leechers: u32| Snapshot {
+            at,
+            seeders: 2,
+            leechers,
+            snatched: 0,
+        };
+        let grow = HashMap::from([(10, vec![snap(99 * H, 2), snap(100 * H, 10)])]);
+        let ctx2 = Ctx {
+            history: &grow,
+            ..ctx
+        };
+        assert!(ratio(&item(10, 1, 2, 10, 0), &ctx2).unwrap() > r(item(10, 1, 2, 10, 0)));
+        assert_eq!(leech_change(&grow[&10], 100 * H), Some(8));
+        assert_eq!(leech_change(&grow[&10][..1], 100 * H), None);
     }
 }

@@ -1,6 +1,8 @@
 //! Keeping list counts fresh in the background, a list page (50 torrents) at a time and
 //! never one torrent at a time. These jobs share one paced loop, in this order:
 //!
+//! - every 2 minutes, the newest page, and every 10 minutes the one after it (`watch`):
+//!   the Ratio list's counts, which matter most in an upload's first hours;
 //! - every 15 minutes, the normal sync (newest pages, back to the previous sync);
 //! - every 4 hours, the most seeded list (3 pages);
 //! - loading older uploads back to a date, when started from the sync page (`backfill`);
@@ -28,6 +30,9 @@ use std::time::Duration;
 
 /// Background sync of the newest pages.
 pub const SYNC_EVERY_SECS: i64 = 15 * 60;
+/// Watch: how often each of the newest pages is read (page 1, page 2).
+pub const WATCH_EVERY_SECS: [i64; 2] = [2 * 60, 10 * 60];
+const WATCH_KEY: &str = "watch_at";
 /// Most seeded list.
 pub const TOP_EVERY_SECS: i64 = 4 * 3600;
 /// A recent pass starts this long after the previous one started.
@@ -84,11 +89,14 @@ impl Lane {
 }
 const PAUSED_KEY: &str = "refresh_paused";
 
-/// `BBT_REFRESH` (`off` disables), `BBT_REFRESH_PER_MIN` (1–5, default 2) and
-/// `BBT_QUIET_HOURS` (`2-8` by default, local time; `off` runs all night).
+/// `BBT_REFRESH` (`off` disables), `BBT_REFRESH_PER_MIN` (1–5, default 2),
+/// `BBT_QUIET_HOURS` (`2-8` by default, local time; `off` runs all night) and
+/// `BBT_WATCH` (`off` stops the fast reads of the newest pages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub enabled: bool,
+    /// Read the newest pages every few minutes, for the Ratio list.
+    pub watch: bool,
     pub per_min: u32,
     /// Start and end hour, local time. The end hour is not quiet.
     pub quiet: Option<(u32, u32)>,
@@ -102,11 +110,18 @@ impl Settings {
             var("BBT_REFRESH_PER_MIN").as_deref(),
             var("BBT_QUIET_HOURS").as_deref(),
         )
+        .with_watch(var("BBT_WATCH").as_deref())
+    }
+
+    fn with_watch(mut self, watch: Option<&str>) -> Self {
+        self.watch = !watch.is_some_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no"));
+        self
     }
 
     pub fn off() -> Self {
         Self {
             enabled: false,
+            watch: false,
             per_min: 2,
             quiet: None,
         }
@@ -124,6 +139,7 @@ impl Settings {
         };
         Self {
             enabled: !enabled.is_some_and(off),
+            watch: true,
             per_min: per_min
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(2)
@@ -311,6 +327,8 @@ pub fn status(store: &Store, set: &Settings, now: i64) -> Result<Value> {
         "quiet": set.quiet.map(|(a, b)| json!({ "from": a, "to": b })),
         "quiet_until": if set.enabled { quiet_until(set.quiet, now) } else { None },
         "paused": paused(store)?,
+        "watch": set.enabled && set.watch,
+        "watch_at": store.get(WATCH_KEY)?.and_then(|v| v.parse::<i64>().ok()),
         "next_pass_at": next(&pass, Lane::Recent),
         "next_pass_old_at": next(&pass_old, Lane::Old),
         "pass": pass,
@@ -365,12 +383,13 @@ pub async fn run(s: Arc<AppState>) {
     );
     let gap = set.gap_secs();
     let mut pass_next_at = [0, 0];
+    let mut watch_at = [0, 0];
     let mut counted = 0;
     tokio::time::sleep(Duration::from_secs(20)).await; // let start-up settle
     loop {
         let now = chrono::Utc::now().timestamp();
         count_requests(&s, now, &mut counted).await;
-        let wait = match tick(&s, cfg, &set, now, pass_next_at).await {
+        let wait = match tick(&s, cfg, &set, now, pass_next_at, &mut watch_at).await {
             Ok(Tick::Ran { requests, pass_gap }) => {
                 if let Some((lane, g)) = pass_gap {
                     pass_next_at[lane as usize] = now + g;
@@ -422,6 +441,7 @@ async fn tick(
     set: &Settings,
     now: i64,
     pass_next_at: [i64; 2],
+    watch_at: &mut [i64; 2],
 ) -> Result<Tick> {
     let job = {
         let store = s.store.lock().await;
@@ -432,7 +452,12 @@ async fn tick(
             return Ok(Tick::Quiet(until));
         }
         let since = |t: Option<i64>| t.map_or(i64::MAX, |t| now - t);
-        if since(store.last_sync_attempt()?) >= SYNC_EVERY_SECS {
+        let watch = (0..2).find(|&p| set.watch && now - watch_at[p] >= WATCH_EVERY_SECS[p]);
+        if let Some(p) = watch {
+            // Counted as read even if it fails, so an error doesn't repeat at once.
+            watch_at[p] = now;
+            Job::Watch(p as u32)
+        } else if since(store.last_sync_attempt()?) >= SYNC_EVERY_SECS {
             Job::Sync
         } else if since(store.get(top::ATTEMPT_KEY)?.and_then(|v| v.parse().ok())) >= TOP_EVERY_SECS
         {
@@ -469,6 +494,9 @@ async fn tick(
     };
     use crate::activity::record;
     let result = match job {
+        Job::Watch(page) => watch_page(&mut store, &mut shared(Site::list_page), now, page)
+            .await
+            .map(|_| None),
         Job::Sync => {
             let out = sync::run(
                 &mut store,
@@ -548,6 +576,7 @@ async fn tick(
     };
     if let Err(e) = &result {
         let kind = match job {
+            Job::Watch(_) => "watch",
             Job::Sync => "sync",
             Job::Top => "top",
             Job::Backfill => "backfill",
@@ -570,10 +599,32 @@ async fn tick(
 
 #[derive(Clone, Copy)]
 enum Job {
+    /// One of the newest pages, by number from 0.
+    Watch(u32),
     Sync,
     Top,
     Backfill,
     Pass(Lane),
+}
+
+/// Read one of the newest pages and save it: new uploads and fresh counts. Not in
+/// the activity list, which would fill up with these; the status shows the last one.
+async fn watch_page(
+    store: &mut Store,
+    source: &mut impl PageSource,
+    now: i64,
+    page: u32,
+) -> Result<u32> {
+    let list = source.fetch_page(page).await?;
+    if list.skipped > list.torrents.len() {
+        bail!("tracker page layout not recognised");
+    }
+    if list.torrents.iter().all(|t| t.sticky) {
+        bail!("tracker page was empty");
+    }
+    let new = store.upsert_torrents(&list.torrents, now)?;
+    store.set(WATCH_KEY, &now.to_string())?;
+    Ok(new)
 }
 
 /// Read the pass's next page (starting a new pass when one is due) and save its counts.
@@ -637,16 +688,20 @@ mod tests {
             s,
             Settings {
                 enabled: true,
+                watch: true,
                 per_min: 2,
                 quiet: Some((2, 8))
             }
         );
+        assert!(!s.with_watch(Some("off")).watch);
+        assert!(s.with_watch(None).watch);
         assert_eq!(s.gap_secs(), 30);
         let s = Settings::parse(Some("off"), Some("9"), Some("off"));
         assert_eq!(
             s,
             Settings {
                 enabled: false,
+                watch: true,
                 per_min: 5,
                 quiet: None
             }
@@ -857,5 +912,18 @@ mod tests {
                 .filter(|r| r.id <= 2)
                 .all(|r| r.seeders == 77 && r.stats_at == 500)
         );
+    }
+
+    #[tokio::test]
+    async fn watch_saves_the_newest_page_and_stops_on_odd_ones() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut src = Pages(vec![page(vec![t(1, 300), t(2, 200)])]);
+        assert_eq!(watch_page(&mut s, &mut src, 500, 0).await.unwrap(), 2);
+        assert_eq!(s.get(WATCH_KEY).unwrap().as_deref(), Some("500"));
+        assert_eq!(s.list_torrents(&Default::default()).unwrap().len(), 2);
+        // Read again: the page is gone (empty), which pauses instead of passing.
+        let err = watch_page(&mut s, &mut src, 600, 0).await.unwrap_err();
+        assert!(err.to_string().contains("empty"));
+        assert_eq!(s.get(WATCH_KEY).unwrap().as_deref(), Some("500"));
     }
 }

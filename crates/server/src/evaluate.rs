@@ -28,7 +28,7 @@ pub const TOP_SHARE: f64 = 0.10;
 const LOCAL_OFFSET_SECS: i64 = 7 * 3600;
 
 const ITEM_COLUMNS: &str = "t.id, t.uploaded_at, t.seeders, t.leechers, t.snatched,
-    t.size_bytes, t.free IS NOT NULL, t.category, t.uploader";
+    t.size_bytes, t.free, t.category, t.uploader";
 
 fn item(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -38,7 +38,7 @@ fn item(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         leechers: r.get(3)?,
         snatched: r.get(4)?,
         size_bytes: r.get(5)?,
-        free: r.get(6)?,
+        free: crate::rank::free_share(r.get::<_, Option<String>>(6)?.as_deref()),
         category: r.get(7)?,
         uploader: r.get(8)?,
     })

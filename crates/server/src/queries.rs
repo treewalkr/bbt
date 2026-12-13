@@ -54,7 +54,13 @@ pub enum View {
     All,
     /// The tracker's most seeded list, in its order, without marked torrents.
     Top,
+    /// Unmarked uploads of the last few hours still worth downloading to build ratio,
+    /// best first by the `ratio` model.
+    Ratio,
 }
+
+/// The Ratio list holds uploads this recent: the chance is gone by then.
+pub const RATIO_HOURS: i64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sort {
@@ -139,6 +145,9 @@ pub struct TorrentRow {
     /// The ranking model's score, when the list is sorted by one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    /// In the Ratio list: leechers gained (or lost) over about the last hour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leech_change: Option<i64>,
     /// Other uploads of the same release, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<OtherUpload>,
@@ -189,6 +198,7 @@ impl Store {
                              LEFT JOIN details d ON d.torrent_id = t.id WHERE 1=1",
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        let now = chrono::Utc::now().timestamp();
         match f.view {
             View::New => sql.push_str(" AND m.state IS NULL"),
             View::Marked(mark) => {
@@ -197,6 +207,10 @@ impl Store {
             }
             View::All => {}
             View::Top => sql.push_str(" AND p.rank IS NOT NULL AND m.state IS NULL"),
+            View::Ratio => {
+                sql.push_str(" AND m.state IS NULL AND t.uploaded_at >= ?");
+                args.push(Box::new(now - RATIO_HOURS * 3600));
+            }
         }
         if let (Some(from), View::New | View::All) = (f.from, f.view) {
             sql.push_str(" AND t.uploaded_at >= ?");
@@ -233,6 +247,7 @@ impl Store {
         // A model ranks everything that matches; the limit applies after.
         let model = match (f.view, f.sort) {
             (View::Top, _) => None,
+            (View::Ratio, _) => crate::rank::model("ratio"),
             (_, Sort::Model(name)) => crate::rank::model(name),
             _ => None,
         };
@@ -243,7 +258,16 @@ impl Store {
             .query_map(params_from_iter(args.iter()), row_to_torrent)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if let Some(m) = model {
-            self.rank_rows(&mut rows, m, chrono::Utc::now().timestamp())?;
+            let history = self.rank_rows(&mut rows, m, now)?;
+            if f.view == View::Ratio {
+                use crate::rank::{RATIO_MIN_PER_SEEDER, leech_change, leech_per_seed};
+                rows.retain(|r| {
+                    r.leechers > 0 && leech_per_seed(r.seeders, r.leechers) >= RATIO_MIN_PER_SEEDER
+                });
+                for r in rows.iter_mut() {
+                    r.leech_change = history.get(&r.id).and_then(|s| leech_change(s, now));
+                }
+            }
             rows.truncate(limit as usize);
         }
         self.attach_others(&mut rows)?;
@@ -251,8 +275,14 @@ impl Store {
     }
 
     /// Score every row with `m` (counts as they are now, taste from all your marks) and
-    /// sort best first; rows the model can't score go last, newest first.
-    fn rank_rows(&self, rows: &mut [TorrentRow], m: &crate::rank::Model, now: i64) -> Result<()> {
+    /// sort best first; rows the model can't score go last, newest first. Returns the
+    /// snapshots it used.
+    fn rank_rows(
+        &self,
+        rows: &mut [TorrentRow],
+        m: &crate::rank::Model,
+        now: i64,
+    ) -> Result<std::collections::HashMap<u64, Vec<crate::store::Snapshot>>> {
         use crate::rank::{Ctx, Item, key};
         let oldest = rows.iter().map(|r| r.uploaded_at).min().unwrap_or(now);
         let history = self.snapshots_for_uploads(oldest, now)?;
@@ -271,14 +301,14 @@ impl Store {
                 leechers: r.leechers,
                 snatched: r.snatched,
                 size_bytes: r.size_bytes,
-                free: r.free.is_some(),
+                free: crate::rank::free_share(r.free.as_deref()),
                 category: r.category,
                 uploader: r.uploader.clone(),
             };
             r.score = (m.score)(&it, &ctx);
         }
         rows.sort_by(|a, b| key(b.score).total_cmp(&key(a.score)));
-        Ok(())
+        Ok(history)
     }
 
     /// Fill `others` from every torrent sharing a release code with another.
@@ -509,6 +539,7 @@ impl View {
             "new" => Some(View::New),
             "all" => Some(View::All),
             "top" => Some(View::Top),
+            "ratio" => Some(View::Ratio),
             other => Mark::parse(other).map(View::Marked),
         }
     }
@@ -544,6 +575,7 @@ fn row_to_torrent(r: &Row) -> rusqlite::Result<TorrentRow> {
         rating: r.get(18)?,
         release: r.get(19)?,
         score: None,
+        leech_change: None,
         others: Vec::new(),
     })
 }
@@ -846,5 +878,35 @@ mod tests {
         assert_eq!(Sort::parse("rank:hot"), Some(Sort::Model("hot")));
         assert_eq!(Sort::parse("rank:nope"), None);
         assert_eq!(Sort::parse("hot"), None);
+    }
+
+    #[test]
+    fn ratio_view_holds_recent_unmarked_torrents_in_demand() {
+        let now = chrono::Utc::now().timestamp();
+        let mut s = Store::open_in_memory().unwrap();
+        let row = |id: u64, age_h: i64, seeders: u32, leechers: u32| {
+            let mut x = t(id, 1, now - age_h * 3600, seeders, &format!("t{id}"), false);
+            x.leechers = leechers;
+            x.size_bytes = 4 << 30;
+            x
+        };
+        let rows = [
+            row(1, 1, 2, 20),  // best
+            row(2, 2, 5, 10),  // good
+            row(3, 1, 30, 4),  // too few leechers per seeder
+            row(4, 12, 1, 30), // too old
+            row(5, 1, 1, 30),  // marked
+            row(6, 3, 1, 0),   // no leechers
+        ];
+        s.upsert_torrents(&rows, now).unwrap();
+        s.set_marks(&[5], Some(Mark::Viewed), now).unwrap();
+        let f = Filter {
+            view: View::Ratio,
+            ..Default::default()
+        };
+        let got = s.list_torrents(&f).unwrap();
+        assert_eq!(ids(&got), [1, 2]);
+        assert!(got.iter().all(|r| r.score.is_some()));
+        assert_eq!(View::parse("ratio"), Some(View::Ratio));
     }
 }

@@ -78,6 +78,7 @@ work until **Resume**.
 
 While the server runs, it keeps counts fresh a list page (50 torrents) at a time, never one torrent at a time:
 
+- every 2 minutes the newest page, and every 10 minutes the one after it, for the **Ratio** list (`BBT_WATCH=off` stops these)
 - every 15 minutes, a sync like **Sync now**, so new uploads arrive on their own
 - every 4 hours, the 3 pages of **Most seeded**
 - older uploads back to a date, when started from the Sync page
@@ -85,6 +86,10 @@ While the server runs, it keeps counts fresh a list page (50 torrents) at a time
 - once a day, a pass over the older days back to the oldest unmarked torrent, spread over about 12 hours
 
 At most 2 requests a minute (`BBT_REFRESH_PER_MIN`, 1 to 5), nothing from 02:00 to 08:00 (`BBT_QUIET_HOURS`), and a pass never reads past the range bbt already has every upload of. A captcha, a login problem, unread mail or any page bbt doesn't recognise stops it until you press **Resume** under the sync button; a network error only waits 5 minutes. `BBT_REFRESH=off` turns it off.
+
+## Ratio list
+
+**Ratio** holds unmarked uploads from the last 8 hours worth downloading to build your ratio, ranked by the Ratio builder model below, and leaves out any with fewer than one leecher for every two seeders. Leechers per seeder fall from about 4 in an upload's first hours to under 0.5 by 8 hours, so that is the window. The list reloads from bbt every 15 seconds while it's on screen (no tracker request), each row shows leechers/seeders with the change over the last hour, and **Download** saves the .torrent and moves it to Downloaded. `#ratio` opens it directly.
 
 ## Ranking models
 
@@ -95,7 +100,8 @@ At most 2 requests a minute (`BBT_REFRESH_PER_MIN`, 1 to 5), nothing from 02:00 
 | Hot | (seeders + 2 × leechers) / (hours since upload + 2)^1.5 |
 | Demand | (snatched + 20) / (days since upload + 2) |
 | Trending | new snatches, plus half the new leechers, per hour over the last day; needs two saved readings |
-| Best grab | Hot × 1.5 when free × a bonus when leechers outnumber seeders, ÷ (1 + GB)^0.3 |
+| Best grab | Hot × up to 1.5 when free × a bonus when leechers outnumber seeders, ÷ (1 + GB)^0.3 |
+| Ratio builder | leechers per seeder (at most 10) × ln(1 + leechers) × freshness (half at 4 hours, near 0 by 8) × leechers joining over the last hour × up to 1.5 when free × a size factor (best from 2 to 20 GB) |
 | Your taste | how keen you were on torrents with the same uploader, category and size band |
 | Your taste × Hot | both multiplied |
 

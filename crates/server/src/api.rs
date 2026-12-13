@@ -203,6 +203,12 @@ async fn summary(
             &s.config.as_ref().map_or(refresh::Settings::off(), |c| c.refresh),
             chrono::Utc::now().timestamp(),
         )?,
+        "ratio": {
+            "count": store.list_torrents(&Filter {
+                view: View::Ratio,
+                ..Default::default()
+            })?.len(),
+        },
         "top": {
             "count": store.count_top_seeded()?,
             "fetched_at": store.get(top::FETCHED_KEY)?.and_then(|v| v.parse::<i64>().ok()),
