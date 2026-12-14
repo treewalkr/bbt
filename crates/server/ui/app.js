@@ -304,7 +304,70 @@ function cardHTML(it) {
   <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${S.view === "ratio" ? `${it.leechers} leech · ${it.seeders} seed` : `${it.seeders} seeding`}</span><span title="Uploaded ${fmtWhen(it.uploaded_at)}">${ageShort(it.uploaded_at)}</span></div></div>`;
 }
 let shown = [];
+/* Long lists are drawn in stages: the rows on screen (and a margin) at once, the rest in
+   batches straight after, so a 5000-row list shows as fast as a short one. */
+const FIRST_ROWS = 150, FILL_ROWS = 200;
+let pending = null, fillT; // {items:[{key, it}], byDay}: rows not drawn yet, in list order
+const listHTML = (items, byDay) => S.grid ? items.map(cardHTML).join("") : items.map(it => rowHTML(it, byDay)).join("");
+function gheadHTML(g) {
+  const nNew = g.items.filter(i => !i.mark).length;
+  return `<h3>${esc(g.label)}</h3>
+      <span class="sub">${plural(g.items.length, "torrent")}${nNew && S.view !== "new" && S.view !== "ratio" ? `, <b>${nNew} new</b>` : ""}${g.sub ? ` · ${esc(g.sub)}` : ""}</span>
+      <span class="act">${bulkable() && nNew ? bulkButton(g.key, nNew) : ""}</span>`;
+}
+const sectionHTML = (g, items, byDay) => `<section class="group" data-g="${esc(g.key)}"><div class="ghead">${gheadHTML(g)}</div>
+      <div ${S.grid ? 'class="cards" ' : ""}role="listbox">${listHTML(items, byDay)}</div></section>`;
+function colheadHTML(byDay) {
+  if (S.grid) return "";
+  const total = S.summary?.counts.total ?? 0;
+  return `<div class="colhead"><span></span><span></span><span></span><span class="l">${S.view === "all" && total > flat.length && flat.length < 5000 ? `Title · ${flat.length} uploaded ${rangeText()}, of ${total} in bbt` : flat.length >= 5000 ? "Title · first 5000 shown" : "Title"}</span><span>Size</span><span class="c-stat">${stat()[0]}</span><span class="c-time">${byDay ? "Time" : "Age"}</span></div>`;
+}
+const sectionEl = key => main.querySelector(`.group[data-g="${CSS.escape(key)}"]`);
+// Draw up to n more of the waiting rows, each into its day's section (made when first needed).
+function fillRows(n) {
+  clearTimeout(fillT);
+  if (!pending) return;
+  const batch = pending.items.splice(0, n);
+  for (let i = 0; i < batch.length;) {
+    const key = batch[i].key; let j = i;
+    while (j < batch.length && batch[j].key === key) j++;
+    const items = batch.slice(i, j).map(b => b.it), sec = sectionEl(key);
+    if (sec) sec.querySelector("[role=listbox]").insertAdjacentHTML("beforeend", listHTML(items, pending.byDay));
+    else {
+      const g = shown.find(x => x.key === key);
+      if (g) main.insertAdjacentHTML("beforeend", sectionHTML(g, items, pending.byDay));
+    }
+    i = j;
+  }
+  if (pending.items.length) fillT = setTimeout(() => fillRows(FILL_ROWS), 0);
+  else { pending = null; renderFooter(); }
+}
+const flushRows = () => { while (pending) fillRows(Infinity); };
+// A torrent's row, drawing the waiting rows first if it isn't on the page yet.
+function rowEl(id) {
+  const sel = `[data-id="${id}"]`;
+  let el = main.querySelector(sel);
+  if (!el && pending) { flushRows(); el = main.querySelector(sel); }
+  return el;
+}
+// What follows the list. It waits for the last row: the older-page loader reads the
+// tracker when it scrolls into view, so it must never sit under a half-drawn list.
+function renderFooter() {
+  const oldest = S.summary?.coverage_from;
+  if (S.view === "all" && S.sort === "new" && S.summary?.counts.total) {
+    main.insertAdjacentHTML("beforeend", olderHTML());
+    const el = $("#older"); if (el) olderObserver.observe(el);
+  } else if (oldest && S.view === "new" && flat.length && cutoff() < oldest - 3600) {
+    main.insertAdjacentHTML("beforeend", `<p class="coverage">bbt has every upload back to ${fmtWhen(oldest)}. Earlier ones aren't loaded yet, so this list can't go further back. Open Everything and scroll to the end to load older pages.</p>`);
+  }
+}
+function renderChrome() {
+  renderNav(); renderBins(); renderTarget(); renderSyncText(); syncRange();
+  if (S.drawer) renderDrawer();
+  if (SW.open) renderSwipe();
+}
 function render() {
+  clearTimeout(fillT); pending = null;
   const gs = groups(); shown = gs; flat = gs.flatMap(g => g.items);
   if (S.focus && !flat.some(i => i.id === S.focus)) S.focus = null;
   if (!S.focus && flat.length) S.focus = flat[0].id;
@@ -328,29 +391,56 @@ function render() {
     main.innerHTML = `<div class="empty">${msg}</div>`;
     fillActivity();
   } else {
-    const total = S.summary?.counts.total ?? 0;
-    const head = S.grid ? "" : `<div class="colhead"><span></span><span></span><span></span><span class="l">${S.view === "all" && total > flat.length && flat.length < 5000 ? `Title · ${flat.length} uploaded ${rangeText()}, of ${total} in bbt` : flat.length >= 5000 ? "Title · first 5000 shown" : "Title"}</span><span>Size</span><span class="c-stat">${stat()[0]}</span><span class="c-time">${byDay ? "Time" : "Age"}</span></div>`;
     main.classList.toggle("has-colhead", !S.grid);
     main.classList.toggle("mixed", mixedView()); // the lists where states differ
-    setHTML(main, head + gs.map(g => {
-      const nNew = g.items.filter(i => !i.mark).length;
-      return `<section class="group" data-g="${g.key}"><div class="ghead"><h3>${esc(g.label)}</h3>
-      <span class="sub">${plural(g.items.length, "torrent")}${nNew && S.view !== "new" && S.view !== "ratio" ? `, <b>${nNew} new</b>` : ""}${g.sub ? ` · ${esc(g.sub)}` : ""}</span>
-      <span class="act">${bulkable() && nNew ? bulkButton(g.key, nNew) : ""}</span></div>
-      ${S.grid ? `<div class="cards" role="listbox">${g.items.map(cardHTML).join("")}</div>` : `<div role="listbox">${g.items.map(it => rowHTML(it, byDay)).join("")}</div>`}</section>`;
-    }).join(""));
+    // Draw at once everything up to the focused torrent and past the bottom of the screen
+    // (rows are at least 40px tall, so this errs long), then the rest in batches.
+    const focusAt = flat.findIndex(i => i.id === S.focus);
+    let budget = Math.max(FIRST_ROWS, focusAt + 60, Math.ceil((main.scrollTop + main.clientHeight) / 40) + 60);
+    const rest = [];
+    let html = colheadHTML(byDay);
+    for (const g of gs) {
+      const now = budget > 0 ? g.items.slice(0, budget) : [];
+      budget -= now.length;
+      if (now.length) html += sectionHTML(g, now, byDay);
+      for (const it of g.items.slice(now.length)) rest.push({key: g.key, it});
+    }
+    setHTML(main, html);
+    if (rest.length) { pending = {items: rest, byDay}; fillT = setTimeout(() => fillRows(FILL_ROWS), 0); }
   }
-  const oldest = S.summary?.coverage_from;
-  if (S.view === "all" && S.sort === "new" && S.summary?.counts.total) {
-    main.insertAdjacentHTML("beforeend", olderHTML());
-    const el = $("#older"); if (el) olderObserver.observe(el);
-  } else if (oldest && S.view === "new" && flat.length && cutoff() < oldest - 3600) {
-    main.insertAdjacentHTML("beforeend", `<p class="coverage">bbt has every upload back to ${fmtWhen(oldest)}. Earlier ones aren't loaded yet, so this list can't go further back. Open Everything and scroll to the end to load older pages.</p>`);
-  }
+  if (!pending) renderFooter();
   if (keepBanner) main.prepend(keepBanner);
-  renderNav(); renderBins(); renderTarget(); renderSyncText(); syncRange();
-  if (S.drawer) renderDrawer();
-  if (SW.open) renderSwipe();
+  renderChrome();
+}
+/* After a mark or rating, change just those rows (and the counts in their day headings)
+   instead of drawing the whole list again. */
+function patchRows(ids) {
+  const gs = groups(), next = gs.flatMap(g => g.items);
+  if (!next.length || !main.querySelector(".group")) return render();
+  shown = gs; flat = next;
+  if (S.focus && !flat.some(i => i.id === S.focus)) S.focus = null;
+  if (!S.focus) S.focus = flat[0].id;
+  const byDay = S.sort === "new" && !ownOrder(), byId = new Map(flat.map(i => [i.id, i]));
+  if (pending) pending.items = pending.items.filter(p => byId.has(p.it.id));
+  for (const id of ids) {
+    const el = main.querySelector(`[data-id="${id}"]`), it = byId.get(id);
+    if (!el) continue;
+    if (!it) { el.remove(); continue; }
+    const img = el.querySelector(".poster img");
+    el.insertAdjacentHTML("afterend", listHTML([it], byDay));
+    const now = el.nextElementSibling; el.remove();
+    const fresh = now.querySelector(".poster img");
+    if (img && fresh && img.src === fresh.src) fresh.replaceWith(img); // no flash while it reloads
+  }
+  for (const el of main.querySelectorAll("[data-id].focus")) { el.classList.remove("focus"); el.setAttribute("aria-selected", "false"); }
+  const f = main.querySelector(`[data-id="${S.focus}"]`);
+  if (f) { f.classList.add("focus"); f.setAttribute("aria-selected", "true"); }
+  for (const sec of main.querySelectorAll(".group")) {
+    const g = gs.find(x => x.key === sec.dataset.g);
+    if (!g) sec.remove(); else sec.querySelector(".ghead").innerHTML = gheadHTML(g);
+  }
+  const ch = main.querySelector(".colhead"); if (ch) ch.outerHTML = colheadHTML(byDay);
+  renderChrome();
 }
 function renderNav() {
   const c = S.summary?.counts;
@@ -819,7 +909,7 @@ async function setMark(ids, mark, {advance = false} = {}) {
     marksChanged(ids, mark);
     if (leaving) S.items = S.items.filter(i => !ids.includes(i.id));
     else S.items.forEach(i => { if (ids.includes(i.id)) i.mark = mark; });
-    render(); scrollFocus(); refreshSummary().then(() => document.querySelector(`.bin[data-mark="${mark}"]`)?.classList.add("bump"));
+    patchRows(ids); scrollFocus(); refreshSummary().then(() => document.querySelector(`.bin[data-mark="${mark}"]`)?.classList.add("bump"));
   };
   if (nodes.length && nodes.length < 60 && !matchMedia("(prefers-reduced-motion: reduce)").matches) { nodes.forEach(n => n.classList.add("leaving")); setTimeout(apply, 260); }
   else apply();
@@ -848,7 +938,7 @@ async function undoOne() {
   toast(left ? `Change undone. ${plural(left, "more change")} to undo` : "Change undone. Nothing left to undo", left > 0);
 }
 const targets = () => S.sel.size ? [...S.sel] : S.focus ? [S.focus] : [];
-function scrollFocus() { main.querySelector(`[data-id="${S.focus}"]`)?.scrollIntoView({block:"nearest"}); }
+function scrollFocus() { if (S.focus) rowEl(S.focus)?.scrollIntoView({block:"nearest"}); }
 function gridCols() {
   const cards = [...main.querySelectorAll(".card")];
   if (!cards.length) return 1;
@@ -861,7 +951,7 @@ function move(d) {
   if (!n) return;
   main.querySelector(".focus")?.classList.remove("focus");
   S.focus = n.id;
-  const el = main.querySelector(`[data-id="${n.id}"]`);
+  const el = rowEl(n.id);
   el?.classList.add("focus"); el?.scrollIntoView({block:"nearest"});
   pick(); renderTarget(); announce(n);
   if (S.drawer) openDrawer(n.id, {delay: FOLLOW_MS});
@@ -1878,7 +1968,7 @@ async function setRating(ids, stars) {
   pushUndo({kind: "rating", previous: res.previous});
   S.items.forEach(i => { if (ids.includes(i.id)) i.rating = stars; });
   S.sel.clear();
-  if (S.sort === "rating") await load(); else render();
+  if (S.sort === "rating") await load(); else patchRows(ids);
   const what = ids.length === 1 ? "" : ` ${ids.length} torrents`;
   toast(stars ? `Rated${what} ${stars} star${stars === 1 ? "" : "s"}` : `Rating cleared${what ? " on" + what : ""}`);
 }
@@ -1924,8 +2014,11 @@ async function loadKeepingPlace() {
   const anchor = [...main.querySelectorAll("[data-id]")].find(r => r.getBoundingClientRect().bottom > top);
   const id = anchor?.dataset.id, was = anchor?.getBoundingClientRect().top;
   await load();
-  const now = id && main.querySelector(`[data-id="${id}"]`);
-  if (now) main.scrollTop += now.getBoundingClientRect().top - was;
+  // Rows off screen are laid out at an estimated height (content-visibility), and those
+  // near the screen take their real height a frame or two later: line up again each frame.
+  const put = () => { const now = id && rowEl(id); const d = now ? now.getBoundingClientRect().top - was : 0; if (d) main.scrollTop += d; return d; };
+  put();
+  for (let i = 0; i < 4; i++) { await new Promise(r => requestAnimationFrame(r)); if (!put() && i) break; }
 }
 async function doSync() {
   if (S.syncing) return;
