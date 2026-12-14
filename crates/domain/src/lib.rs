@@ -43,6 +43,12 @@ pub fn is_login_page(html: &str) -> bool {
     html.contains("action=\"takelogin.php\"")
 }
 
+/// The tracker's "you have unread mail, read it before downloading" page, sent in
+/// place of a file until the mail is opened on the site.
+pub fn is_unread_mail_page(html: &str) -> bool {
+    html.contains("You have unread mail")
+}
+
 /// Parse every torrent row (`<tr data-category-id=…>`) on a list page.
 pub fn parse_list_page(html: &str) -> ListPage {
     let doc = Html::parse_document(html);
@@ -425,5 +431,9 @@ mod tests {
             r#"<form method="post" action="takelogin.php">"#
         ));
         assert!(!is_login_page("<html>list</html>"));
+        assert!(is_unread_mail_page(
+            "<h2>Sorry...</h2><h3>You have unread mail, read it first <a href=inbox.php>คลิก</a></h3>"
+        ));
+        assert!(!is_unread_mail_page("<a href=inbox.php>Messages</a>"));
     }
 }

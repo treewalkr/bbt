@@ -1,6 +1,6 @@
 //! Minimal tracker HTTP client: login, cookies, polite pacing, Thai decoding.
 
-use bbt_domain::{DownloadGate, is_login_page, parse_download_gate};
+use bbt_domain::{DownloadGate, is_login_page, is_unread_mail_page, parse_download_gate};
 use rand::RngExt;
 use reqwest::header::{COOKIE, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
 use reqwest::{Response, StatusCode, redirect};
@@ -20,6 +20,9 @@ pub enum Error {
     NotLoggedIn,
     #[error("login failed: {0}")]
     LoginFailed(String),
+    /// Downloads are blocked until the mail is read on the site.
+    #[error("unread mail on the tracker: read it on the site before downloading")]
+    UnreadMail,
     #[error("unexpected response from {path}: {detail}")]
     Unexpected {
         path: String,
@@ -64,6 +67,9 @@ enum Fetched {
 }
 
 fn unexpected_page(path: &str, html: &str) -> Error {
+    if is_unread_mail_page(html) {
+        return Error::UnreadMail;
+    }
     Error::Unexpected {
         path: path.into(),
         detail: format!("got a page instead of a file: {}", summarize(html)),
@@ -447,6 +453,16 @@ fn parse_cookie_header(header: &str) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unread_mail_page_says_so() {
+        let mail = "<h2>Sorry...</h2>You have unread mail <a href=inbox.php>อ่าน</a>";
+        assert!(matches!(unexpected_page("/d", mail), Error::UnreadMail));
+        assert!(matches!(
+            unexpected_page("/d", "<p>Daily limit</p>"),
+            Error::Unexpected { page: Some(_), .. }
+        ));
+    }
 
     #[test]
     fn parses_set_cookie() {
