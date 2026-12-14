@@ -1,6 +1,6 @@
 //! Minimal tracker HTTP client: login, cookies, polite pacing, Thai decoding.
 
-use bbt_domain::{DownloadGate, is_login_page, is_unread_mail_page, parse_download_gate};
+use bbt_domain::{DownloadGate, is_login_page, parse_download_gate};
 use rand::RngExt;
 use reqwest::header::{COOKIE, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
 use reqwest::{Response, StatusCode, redirect};
@@ -66,8 +66,8 @@ enum Fetched {
     Page(String),
 }
 
-fn unexpected_page(path: &str, html: &str) -> Error {
-    if is_unread_mail_page(html) {
+fn unexpected_page(path: &str, html: &str, mail_notice: Option<&str>) -> Error {
+    if mail_notice.is_some_and(|n| !n.is_empty() && html.contains(n)) {
         return Error::UnreadMail;
     }
     Error::Unexpected {
@@ -88,6 +88,11 @@ pub struct Site {
     pub hash_param: String,
     /// Category ids and names, in display order. Empty hides categories in the UI.
     pub categories: Vec<(u32, String)>,
+    /// Id of the link on the countdown page shown before a download.
+    pub gate_button: String,
+    /// Text on the page the site sends instead of a file while there is unread mail.
+    /// `None` leaves that page reported as unexpected.
+    pub mail_notice: Option<String>,
 }
 
 impl Default for Site {
@@ -97,6 +102,8 @@ impl Default for Site {
             device_cookie: "did".into(),
             hash_param: "hash_id".into(),
             categories: Vec::new(),
+            gate_button: "download-button".into(),
+            mail_notice: None,
         }
     }
 }
@@ -146,6 +153,8 @@ pub struct Client {
     min_gap: Duration,
     next_allowed: Instant,
     requests: u32,
+    gate_button: String,
+    mail_notice: Option<String>,
 }
 
 impl Client {
@@ -173,7 +182,16 @@ impl Client {
             min_gap,
             next_allowed: Instant::now(),
             requests: 0,
+            gate_button: Site::default().gate_button,
+            mail_notice: None,
         })
+    }
+
+    /// Use the site's names for the download countdown and the unread-mail page.
+    pub fn with_site(mut self, site: &Site) -> Self {
+        self.gate_button = site.gate_button.clone();
+        self.mail_notice = site.mail_notice.clone();
+        self
     }
 
     /// Cookies to persist so the next run can skip logging in.
@@ -283,8 +301,8 @@ impl Client {
         match self.get_file(path, None).await? {
             Fetched::File(file) => Ok(DownloadStep::File(file)),
             Fetched::Page(html) => {
-                let gate =
-                    parse_download_gate(&html).ok_or_else(|| unexpected_page(path, &html))?;
+                let gate = parse_download_gate(&html, &self.gate_button)
+                    .ok_or_else(|| unexpected_page(path, &html, self.mail_notice.as_deref()))?;
                 Ok(DownloadStep::Wait(PendingDownload {
                     gate,
                     referer: path.into(),
@@ -300,7 +318,11 @@ impl Client {
             .await?
         {
             Fetched::File(file) => Ok(file),
-            Fetched::Page(html) => Err(unexpected_page(&pending.gate.path, &html)),
+            Fetched::Page(html) => Err(unexpected_page(
+                &pending.gate.path,
+                &html,
+                self.mail_notice.as_deref(),
+            )),
         }
     }
 
@@ -456,11 +478,21 @@ mod tests {
 
     #[test]
     fn unread_mail_page_says_so() {
-        let mail = "<h2>Sorry...</h2>You have unread mail <a href=inbox.php>อ่าน</a>";
-        assert!(matches!(unexpected_page("/d", mail), Error::UnreadMail));
+        let notice = Some("You have unread mail");
+        let mail =
+            "<h2>Sorry...</h2>You have unread mail, read it first <a href=inbox.php>read</a>";
         assert!(matches!(
-            unexpected_page("/d", "<p>Daily limit</p>"),
+            unexpected_page("/d", mail, notice),
+            Error::UnreadMail
+        ));
+        assert!(matches!(
+            unexpected_page("/d", "<p>Daily limit</p>", notice),
             Error::Unexpected { page: Some(_), .. }
+        ));
+        // Without a notice set in .env, nothing is taken for the mail page.
+        assert!(matches!(
+            unexpected_page("/d", mail, None),
+            Error::Unexpected { .. }
         ));
     }
 

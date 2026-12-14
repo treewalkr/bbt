@@ -45,8 +45,8 @@ impl Config {
     }
 }
 
-/// `TRACKER_LIST_PATH`, `TRACKER_DEVICE_COOKIE`, `TRACKER_HASH_PARAM` and
-/// `TRACKER_CATEGORIES`, each optional.
+/// `TRACKER_LIST_PATH`, `TRACKER_DEVICE_COOKIE`, `TRACKER_HASH_PARAM`,
+/// `TRACKER_CATEGORIES`, `TRACKER_GATE_BUTTON` and `TRACKER_MAIL_NOTICE`, each optional.
 fn site_from_env() -> Site {
     let d = Site::default();
     let var = |key: &str, default: String| {
@@ -60,6 +60,8 @@ fn site_from_env() -> Site {
         device_cookie: var("TRACKER_DEVICE_COOKIE", d.device_cookie),
         hash_param: var("TRACKER_HASH_PARAM", d.hash_param),
         categories: parse_categories(&var("TRACKER_CATEGORIES", String::new())),
+        gate_button: var("TRACKER_GATE_BUTTON", d.gate_button),
+        mail_notice: Some(var("TRACKER_MAIL_NOTICE", String::new())).filter(|n| !n.is_empty()),
     }
 }
 
@@ -90,7 +92,8 @@ pub fn client(store: &Store, cfg: &Config) -> Result<Client> {
         &device_id,
         cookies.as_deref(),
         REQUEST_GAP,
-    )?)
+    )?
+    .with_site(&cfg.site))
 }
 
 /// Sync against the real site. Saves cookies even when the sync fails.

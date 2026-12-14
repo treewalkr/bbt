@@ -43,12 +43,6 @@ pub fn is_login_page(html: &str) -> bool {
     html.contains("action=\"takelogin.php\"")
 }
 
-/// The tracker's "you have unread mail, read it before downloading" page, sent in
-/// place of a file until the mail is opened on the site.
-pub fn is_unread_mail_page(html: &str) -> bool {
-    html.contains("You have unread mail")
-}
-
 /// Parse every torrent row (`<tr data-category-id=…>`) on a list page.
 pub fn parse_list_page(html: &str) -> ListPage {
     let doc = Html::parse_document(html);
@@ -191,11 +185,14 @@ pub struct DownloadGate {
     pub wait_secs: u64,
 }
 
-/// Parse the countdown page that `getfile.php` serves instead of the file.
-pub fn parse_download_gate(html: &str) -> Option<DownloadGate> {
+/// Parse the countdown page the site serves instead of the file. `button_id` is the
+/// id of the link that leads on to the file.
+pub fn parse_download_gate(html: &str, button_id: &str) -> Option<DownloadGate> {
     let doc = Html::parse_document(html);
+    let button =
+        Selector::parse(&format!("a[id=\"{}\"][href]", button_id.replace('"', ""))).ok()?;
     let path = doc
-        .select(&sel("a#download-button[href]"))
+        .select(&button)
         .next()?
         .value()
         .attr("href")?
@@ -431,9 +428,5 @@ mod tests {
             r#"<form method="post" action="takelogin.php">"#
         ));
         assert!(!is_login_page("<html>list</html>"));
-        assert!(is_unread_mail_page(
-            "<h2>Sorry...</h2><h3>You have unread mail, read it first <a href=inbox.php>คลิก</a></h3>"
-        ));
-        assert!(!is_unread_mail_page("<a href=inbox.php>Messages</a>"));
     }
 }
