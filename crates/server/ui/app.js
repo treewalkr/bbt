@@ -55,6 +55,8 @@ function loadCats() {
   return new Set(Object.keys(CATS).map(Number));
 }
 function saveCats() {
+  // Without category names every saved id looks unknown: saving now would wipe the choice.
+  if (!catsOn()) return;
   const categories = [...S.cats];
   localStorage.setItem("bbt_cats", JSON.stringify(categories));
   api("PUT", "/api/prefs", {categories}).catch(e => toast(`Couldn't save categories. ${e.message}`, false));
@@ -89,6 +91,7 @@ function plainError(raw) {
   if (/timed out|timeout/i.test(m)) return "The tracker didn't answer in time. Try again in a minute.";
   if (/error sending request|connection|connect error|dns|refused|unreachable/i.test(m)) return "Can't reach the tracker. Check the connection, then try again.";
   if (/not logged in|login failed/i.test(m)) return "Couldn't log in to the tracker. Check the username and password in .env.";
+  if (/unread mail/i.test(m)) return "You have unread mail on the tracker. Read it on the site, then download again.";
   if (/unexpected response|layout not recognised/i.test(m)) return "The tracker sent a page bbt doesn't recognise. Try again later.";
   const t = m.replace(/\s*\(?(for url\s*)?\(?https?:\/\/[^\s)]+\)?/gi, "").replace(/^(tracker|error):\s*/i, "").trim();
   return t ? t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".") : "Something went wrong.";
@@ -199,6 +202,8 @@ async function load() {
     const [sum, list] = await Promise.all([api("GET", `/api/summary?from=${cutoff()}`), api("GET", `/api/torrents?${listQuery()}`)]);
     if (seq !== S.loadSeq) return;
     S.summary = sum; S.items = list.torrents;
+    // The first summary failed at start-up: now the names are here, load again with them.
+    if (!catsOn() && sum.categories?.length) { setCats(sum.categories); S.cats = loadCats(); return load(); }
     S.pos = new Map(S.items.map((it, i) => [it.id, i + 1])); // places, for ranked sorts
     banner(null);
     render();
@@ -2380,8 +2385,9 @@ $("#help").addEventListener("close", () => { stopCapture(); kbMsg("Click a key t
   S.lastVisit = lv ? Number(lv) : null;
   try { setCats((await api("GET", `/api/summary?from=${cutoff()}`)).categories); } catch { setCats([]); }
   S.cats = loadCats();
-  // The database copy wins: it survives browser storage being cleared.
-  try {
+  // The database copy wins: it survives browser storage being cleared. Only once the
+  // category names are known, or every saved id would be dropped as unknown.
+  if (catsOn()) try {
     const prefs = await api("GET", "/api/prefs");
     if (Array.isArray(prefs.categories)) {
       S.cats = new Set(prefs.categories.filter(c => c in CATS));
