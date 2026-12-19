@@ -56,6 +56,14 @@ Sync never crawls the archive. Each run:
 
 Details pages are fetched only when you open a torrent or download it.
 
+Every tracker request goes through one client, 3 seconds after the request before it. A
+download is the exception: its own requests (the details page, the download link, the
+file after the tracker's countdown) go half a second after the request before them and
+ahead of everything else that is waiting. Screenshot reads let a waiting download go
+first, and list reading (sync, most seeded, older pages, the background loop) stops
+until the download is done. So the tracker never gets two requests less than half a
+second apart, and only a download's come that close.
+
 **Most seeded** mirrors the tracker's list sorted by seeders (`?sortby=8`), in the
 tracker's order. Opening it reads the first 3 pages again (about 150 torrents, 3 seconds
 apart) so the order and counts match the site, at most once every 10 minutes; in between
@@ -86,6 +94,29 @@ While the server runs, it keeps counts fresh a list page (50 torrents) at a time
 - once a day, a pass over the older days back to the oldest unmarked torrent, spread over about 12 hours
 
 At most 2 requests a minute (`BBT_REFRESH_PER_MIN`, 1 to 5), nothing from 02:00 to 08:00 (`BBT_QUIET_HOURS`), and a pass never reads past the range bbt already has every upload of. A captcha, a login problem, unread mail or any page bbt doesn't recognise stops it until you press **Resume** under the sync button; a network error only waits 5 minutes. `BBT_REFRESH=off` turns it off.
+
+## When something is slow
+
+bbt writes timings to `perf.log` next to the database (`./data/perf.log` with Docker) and
+keeps the last 3 days. One line per event, numbers only: no addresses, links or titles.
+
+- `request`: one turn with the tracker. `kind` says what for (`download`, `details`,
+  `counts`, `watch`, `sync`, `top`, `older`, `backfill`, `pass`, `pass_old`), `queue_ms`
+  how long it waited for the client, `gap_ms` how long for the request gap, `tracker_ms`
+  how long the tracker took.
+- `download`: a whole download inside bbt, with its three requests and the countdown
+  added up; `other_ms` is whatever is left.
+- `click`: the same download timed by the browser from the click: `sent_ms` when the
+  request left the browser, `first_byte_ms` when the answer started, `saved_ms` when the
+  file was saved.
+- `image`: a picture that took over 3 seconds; `queued_ms` is how long the browser held
+  it back before asking.
+
+http://localhost:24781/api/perf sums the file up: how many of each event, the middle,
+95th percentile and worst of each timing, and the latest slow lines as written. For a
+download that was slow, compare its `click` line with its `download` line: a late
+`sent_ms` is the browser waiting for a free connection, a large `queue_ms` is bbt
+waiting for the tracker client, a large `tracker_ms` is the tracker itself.
 
 ## Ratio list
 

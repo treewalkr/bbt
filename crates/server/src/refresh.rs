@@ -17,6 +17,7 @@
 
 use crate::api::{AppState, SharedTracker};
 use crate::config::{self, Config};
+use crate::queue::Kind;
 use crate::store::Store;
 use crate::sync::{self, HARD_MAX_PAGES, Outcome, PageSource, Stop};
 use crate::top;
@@ -67,9 +68,14 @@ impl Lane {
 
     /// Name in the activity list.
     pub fn kind(self) -> &'static str {
+        self.reads().name()
+    }
+
+    /// What its page reads are, in the tracker queue and the timing log.
+    fn reads(self) -> Kind {
         match self {
-            Lane::Recent => "pass",
-            Lane::Old => "pass_old",
+            Lane::Recent => Kind::Pass,
+            Lane::Old => Kind::PassOld,
         }
     }
 
@@ -419,7 +425,7 @@ pub async fn run(s: Arc<AppState>) {
 /// Add every tracker request made since the last call (by any part of bbt: they all
 /// share one client) to today's count.
 async fn count_requests(s: &AppState, now: i64, counted: &mut u32) {
-    let Some(total) = s.client.lock().await.as_ref().map(|c| c.requests()) else {
+    let Some(total) = s.tracker.peek().await.as_ref().map(|c| c.requests()) else {
         return;
     };
     let new = total.saturating_sub(*counted);
@@ -480,27 +486,34 @@ async fn tick(
     // Its own connection, so the UI isn't held up while a job waits between pages.
     let mut store = Store::open(&s.db_path)?;
     let before = {
-        let mut client = s.client.lock().await;
+        let mut client = s.tracker.peek().await;
         if client.is_none() {
             *client = Some(config::client(&store, cfg)?);
         }
         client.as_ref().expect("client was just set").requests()
     };
     let gap = Duration::from_secs(set.gap_secs() as u64);
-    let shared = |page: fn(&Site, u32) -> String| Paced {
-        inner: SharedTracker::new(&s.client, cfg, page),
+    // Every page takes its own turn with the client, and waits while a download is
+    // in progress (see `queue`).
+    let shared = |kind: Kind, page: fn(&Site, u32) -> String| Paced {
+        inner: SharedTracker::new(&s.tracker, cfg, kind, page),
         gap,
         started: false,
     };
     use crate::activity::record;
     let result = match job {
-        Job::Watch(page) => watch_page(&mut store, &mut shared(Site::list_page), now, page)
-            .await
-            .map(|_| None),
+        Job::Watch(page) => watch_page(
+            &mut store,
+            &mut shared(Kind::Watch, Site::list_page),
+            now,
+            page,
+        )
+        .await
+        .map(|_| None),
         Job::Sync => {
             let out = sync::run(
                 &mut store,
-                &mut shared(Site::list_page),
+                &mut shared(Kind::Sync, Site::list_page),
                 HARD_MAX_PAGES,
                 now,
             )
@@ -526,7 +539,13 @@ async fn tick(
                 Err(e) => Err(e),
             }
         }
-        Job::Top => match top::refresh(&mut store, &mut shared(Site::top_seeded_page), now).await {
+        Job::Top => match top::refresh(
+            &mut store,
+            &mut shared(Kind::Top, Site::top_seeded_page),
+            now,
+        )
+        .await
+        {
             Ok(top::Outcome::Done { pages, count }) => {
                 let end = chrono::Utc::now().timestamp();
                 record(
@@ -544,7 +563,13 @@ async fn tick(
             Err(e) => Err(e),
         },
         Job::Backfill => {
-            match crate::backfill::step(&mut store, &mut shared(Site::list_page), now).await {
+            match crate::backfill::step(
+                &mut store,
+                &mut shared(Kind::Backfill, Site::list_page),
+                now,
+            )
+            .await
+            {
                 Ok(Some(b)) => record(
                     &store,
                     b.started_at,
@@ -560,7 +585,14 @@ async fn tick(
             }
         }
         Job::Pass(lane) => {
-            match pass_page(&mut store, &mut shared(Site::list_page), now, lane).await {
+            match pass_page(
+                &mut store,
+                &mut shared(lane.reads(), Site::list_page),
+                now,
+                lane,
+            )
+            .await
+            {
                 Ok(Some(p)) => {
                     if p.finished_at.is_some() {
                         let pages = p.next_page - p.start_page;
@@ -585,7 +617,7 @@ async fn tick(
         record(&store, now, now, kind, 0, 0, &format!("stopped: {e:#}"))?;
     }
     let requests = {
-        let client = s.client.lock().await;
+        let client = s.tracker.peek().await;
         let client = client.as_ref().expect("client was just set");
         store.set("cookies", &client.cookie_header())?;
         client.requests() - before

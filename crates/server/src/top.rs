@@ -4,9 +4,7 @@
 
 use crate::store::Store;
 use crate::sync::PageSource;
-use crate::tracker::{self, Client, Credentials, Site};
 use anyhow::Result;
-use bbt_domain::{ListPage, parse_list_page};
 
 /// Pages read per refresh (about 150 torrents).
 pub const PAGES: u32 = 3;
@@ -21,23 +19,6 @@ pub const FETCHED_KEY: &str = "top_fetched_at";
 pub fn cooldown_left(last_attempt: Option<i64>, now: i64) -> Option<i64> {
     let left = last_attempt? + COOLDOWN_SECS - now;
     (left > 0).then_some(left)
-}
-
-/// The tracker's seeders-sorted list.
-pub struct Tracker<'a> {
-    pub client: &'a mut Client,
-    pub creds: &'a Credentials,
-    pub site: &'a Site,
-}
-
-impl PageSource for Tracker<'_> {
-    async fn fetch_page(&mut self, n: u32) -> tracker::Result<ListPage> {
-        let html = self
-            .client
-            .fetch_html(&self.site.top_seeded_page(n), self.creds)
-            .await?;
-        Ok(parse_list_page(&html))
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -90,7 +71,8 @@ pub async fn refresh(store: &mut Store, source: &mut impl PageSource, now: i64) 
 mod tests {
     use super::*;
     use crate::queries::{Filter, Mark, View};
-    use bbt_domain::ListedTorrent;
+    use crate::tracker;
+    use bbt_domain::{ListPage, ListedTorrent};
     use chrono::{TimeZone, Utc};
 
     const NOW: i64 = 1_800_000_000;

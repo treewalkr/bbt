@@ -7,8 +7,10 @@ use crate::tracker::{self, Client, Credentials, Site};
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-/// Minimum gap between any two requests to the tracker.
+/// Minimum gap before a request to the tracker, counted from the one before it.
 pub const REQUEST_GAP: Duration = Duration::from_secs(3);
+/// The same for a download's own requests, which the user is waiting on (see `queue`).
+pub const DOWNLOAD_GAP: Duration = Duration::from_millis(500);
 
 pub const DEFAULT_IMAGE_CACHE_MB: u64 = 2048;
 

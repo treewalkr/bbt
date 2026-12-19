@@ -97,6 +97,43 @@ function plainError(raw) {
   return t ? t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".") : "Something went wrong.";
 }
 
+/* ===== timings ===== */
+// What only the browser can time goes into bbt's timing log (perf.log next to the database,
+// summed up at /api/perf): every Download click, and any picture that took over three seconds.
+// Numbers only: no addresses and no titles.
+const SLOW_IMG_MS = 3000;
+const perfOut = [], clickSeen = new Map(); // torrent id -> what to do with its download's timing
+let perfT;
+const wholeMs = t => Math.max(0, Math.round(t));
+function perfSend(ev) {
+  if (perfOut.length < 200) perfOut.push(ev); // a page of dead pictures is not worth a flood
+  perfT ??= setTimeout(perfFlush, 1500);
+}
+function perfFlush() {
+  clearTimeout(perfT); perfT = null;
+  if (!perfOut.length) return;
+  fetch("/api/perf", {method:"POST", keepalive:true, headers:{"content-type":"application/json"}, body:JSON.stringify({events:perfOut.splice(0, 50)})}).catch(() => {});
+  if (perfOut.length) perfT = setTimeout(perfFlush, 1500);
+}
+addEventListener("pagehide", perfFlush);
+// The browser's own record of each request: when it was asked for, when it left, when the answer came.
+if (window.PerformanceObserver) new PerformanceObserver(list => {
+  for (const e of list.getEntries()) {
+    const at = e.name.startsWith(location.origin) ? e.name.slice(location.origin.length) : "";
+    const dl = at.match(/^\/api\/torrents\/(\d+)\/download$/);
+    if (dl) clickSeen.get(+dl[1])?.(e);
+    else if (at.startsWith("/img?") && e.duration >= SLOW_IMG_MS) perfSend({type:"image", ms:wholeMs(e.duration), queued_ms:e.requestStart ? wholeMs(e.requestStart - e.startTime) : undefined});
+  }
+}).observe({type:"resource"});
+// One Download click, counted from the click: the request leaving the browser, the answer
+// starting, the file saved. A time the browser can't tell is left out.
+async function clickTimed(id, t0, seen, entry) {
+  const e = await Promise.race([entry, new Promise(r => setTimeout(r, 3000))]);
+  if (clickSeen.get(id) === seen.got) clickSeen.delete(id);
+  const since = t => t ? wholeMs(t - t0) : undefined;
+  perfSend({type:"click", id, sent_ms:since(e?.requestStart), first_byte_ms:since(e?.responseStart || seen.first), saved_ms:since(seen.saved), ok:!!seen.ok});
+}
+
 /* ===== time ===== */
 const nowSec = () => Math.floor(Date.now() / 1000);
 const startOfDayIct = t => Math.floor((t + ICT) / DAY) * DAY - ICT;
@@ -526,6 +563,22 @@ function renderSyncBtn() {
 const detailsCache = new Map(), detailsBusy = new Map(); // id -> "load" | "tracker"
 const FOLLOW_MS = 600, SLOW_MS = 400;
 let followT;
+// A screenshot read waits its turn at the tracker (bbt spaces them 3 seconds apart), and the
+// browser opens only six connections to bbt. Stepping through torrents used to leave one waiting
+// read per torrent, which filled them all, and a Download click then waited for a free one. Two
+// go at a time; the rest wait here, the torrent on screen first, then the one asked for last.
+const DETAILS_MAX = 2, detailsWait = []; // [id, go]
+let detailsOut = 0;
+function detailsTurn(id) {
+  if (detailsOut < DETAILS_MAX) { detailsOut++; return Promise.resolve(); }
+  return new Promise(go => detailsWait.push([id, go]));
+}
+function detailsDone() {
+  if (!detailsWait.length) { detailsOut--; return; }
+  const shown = [S.drawer, SW.open ? SW.cur : null, IR.open ? irCur()?.id : null];
+  const i = detailsWait.findIndex(w => shown.includes(w[0]));
+  detailsWait.splice(i < 0 ? detailsWait.length - 1 : i, 1)[0][1]();
+}
 function shotsNote(id) {
   const busy = detailsBusy.get(id);
   if (busy === "tracker") return `<p class="note fetching">Fetching screenshots from the tracker…</p>`;
@@ -645,11 +698,13 @@ async function fetchDetails(id) {
   detailsBusy.set(id, "load");
   // A cache hit answers at once; anything slower is a trip to the tracker.
   const slow = setTimeout(() => { detailsBusy.set(id, "tracker"); detailsChanged(id); }, SLOW_MS);
+  await detailsTurn(id);
   try {
     const d = await api("GET", `/api/torrents/${id}/details`);
     detailsCache.set(id, d);
     if (d.counts) applyCounts(id, d.counts); // a fresh page brings live counts
   } catch (e) { detailsCache.set(id, {error: e.message}); }
+  detailsDone();
   clearTimeout(slow); detailsBusy.delete(id);
   detailsChanged(id);
 }
@@ -691,12 +746,30 @@ function dlButtons(id) {
   const busy = S.downloading.has(id);
   for (const b of main.querySelectorAll(`[data-dl="${id}"]`)) { b.disabled = busy; b.textContent = busy ? "Downloading…" : "Download"; }
 }
+// A download never waits for pictures. The browser opens only six connections to bbt, and
+// pictures still loading can hold every one of them (a list of new posters, a card, the viewer:
+// not all go through the queue below). So they let go of theirs while `ask` sends its request,
+// and carry on once it is on its way. None was showing yet, so nothing on screen changes.
+function aheadOfPictures(ask) {
+  const held = [];
+  for (const img of new Set([...document.images, ...imgBusy.keys()])) {
+    const src = img.getAttribute("src");
+    if (!src || img.complete) continue;
+    img.removeAttribute("src"); // stops the transfer; unlike an empty src, no error event
+    held.push([img, src]);
+  }
+  setTimeout(() => { for (const [img, src] of held) if (!img.hasAttribute("src") && (img.isConnected || imgBusy.has(img))) img.setAttribute("src", src); }, 200);
+  return ask();
+}
 async function download(id) {
-  // Each torrent has its own button; the server queues their tracker requests.
+  // Each torrent has its own button; the server puts downloads ahead of its other tracker requests.
   if (S.downloading.has(id)) return;
+  const t0 = performance.now(), seen = {};
+  const entry = new Promise(got => clickSeen.set(id, seen.got = got));
   S.downloading.add(id); if (S.drawer === id) renderDrawer(); dlButtons(id);
   try {
-    const res = await fetch(`/api/torrents/${id}/download`);
+    const res = await aheadOfPictures(() => fetch(`/api/torrents/${id}/download`));
+    seen.first = performance.now();
     if (!res.ok) throw new Error(plainError((await res.json().catch(() => ({}))).error || res.statusText));
     const cd = res.headers.get("content-disposition") || "";
     const star = cd.match(/filename\*=UTF-8''([^;]+)/);
@@ -704,12 +777,14 @@ async function download(id) {
     const url = URL.createObjectURL(await res.blob());
     const a = Object.assign(document.createElement("a"), {href: url, download: name});
     document.body.append(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+    seen.saved = performance.now(); seen.ok = true;
     toast(`Saved ${name}`, false);
-    await setMark([id], "downloaded");
+    await aheadOfPictures(() => setMark([id], "downloaded")); // the button waits for this too
   } catch (e) {
     toast(`Download failed. ${e.message}`, false);
   } finally {
     S.downloading.delete(id); if (S.drawer === id) renderDrawer(); dlButtons(id);
+    clickTimed(id, t0, seen, entry);
   }
 }
 

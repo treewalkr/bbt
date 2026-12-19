@@ -150,22 +150,26 @@ pub struct Client {
     device_cookie: String,
     device_id: String,
     cookies: BTreeMap<String, String>,
-    min_gap: Duration,
-    next_allowed: Instant,
+    /// How long after one request the next may go (see [`Client::set_gap`]).
+    gap: Duration,
+    /// When the last request was answered.
+    last_request: Option<Instant>,
     requests: u32,
+    /// Time spent waiting for the gap to pass, all requests together.
+    gap_waited: Duration,
     gate_button: String,
     mail_notice: Option<String>,
 }
 
 impl Client {
     /// `saved_cookies` is the value previously returned by [`Client::cookie_header`].
-    /// Every request waits until at least `min_gap` has passed since the last one.
+    /// Every request waits until at least `gap` has passed since the last one.
     pub fn new(
         base: &str,
         device_cookie: &str,
         device_id: &str,
         saved_cookies: Option<&str>,
-        min_gap: Duration,
+        gap: Duration,
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(redirect::Policy::none())
@@ -179,9 +183,10 @@ impl Client {
             device_cookie: device_cookie.into(),
             device_id: device_id.into(),
             cookies,
-            min_gap,
-            next_allowed: Instant::now(),
+            gap,
+            last_request: None,
             requests: 0,
+            gap_waited: Duration::ZERO,
             gate_button: Site::default().gate_button,
             mail_notice: None,
         })
@@ -210,6 +215,22 @@ impl Client {
     /// Number of HTTP requests sent so far.
     pub fn requests(&self) -> u32 {
         self.requests
+    }
+
+    /// The wait after any request before the next ones. A download asks with a
+    /// shorter gap than list and details reads (see `queue`).
+    pub fn set_gap(&mut self, gap: Duration) {
+        self.gap = gap;
+    }
+
+    /// When a request with this gap may go. `None` before the first request.
+    pub fn ready_at(&self, gap: Duration) -> Option<Instant> {
+        self.last_request.map(|at| at + gap)
+    }
+
+    /// Time spent so far waiting for the gap to pass.
+    pub fn gap_waited(&self) -> Duration {
+        self.gap_waited
     }
 
     pub async fn login(&mut self, creds: &Credentials) -> Result<()> {
@@ -388,14 +409,18 @@ impl Client {
     }
 
     async fn send(&mut self, req: reqwest::RequestBuilder) -> Result<Response> {
-        sleep_until(self.next_allowed).await;
+        if let Some(at) = self.ready_at(self.gap) {
+            let from = Instant::now();
+            sleep_until(at).await;
+            self.gap_waited += from.elapsed();
+        }
         let resp = req
             .header(USER_AGENT, UA)
             .header(COOKIE, self.cookie_header())
             .send()
             .await;
         self.requests += 1;
-        self.next_allowed = Instant::now() + self.min_gap;
+        self.last_request = Some(Instant::now());
         let resp = resp?;
         for v in resp.headers().get_all(SET_COOKIE) {
             if let Some((name, value)) = v.to_str().ok().and_then(parse_set_cookie) {

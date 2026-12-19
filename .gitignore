@@ -10,6 +10,8 @@
 *.db
 *.db-*
 last-unexpected-page.html
+perf.log
+perf.log.tmp
 *.torrent
 *.bundle
 

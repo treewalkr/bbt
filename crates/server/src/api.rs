@@ -4,12 +4,14 @@ use crate::config::{self, Config};
 use crate::hosts;
 use crate::images::ImageCache;
 use crate::older;
+use crate::perf::{self, Perf};
 use crate::queries::{Filter, Mark, Sort, View};
+use crate::queue::{DownloadRun, Gaps, Kind, Queue};
 use crate::refresh;
 use crate::store::Store;
 use crate::sync::{self, HARD_MAX_PAGES, Outcome};
 use crate::top;
-use crate::tracker::{self, Client};
+use crate::tracker;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -29,13 +31,25 @@ pub struct AppState {
     /// `None` disables all tracker access (tests).
     pub(crate) config: Option<Config>,
     /// One client for sync, details and downloads, so the request gap applies to all.
-    pub(crate) client: Mutex<Option<Client>>,
+    /// Downloads get it first (see `queue`).
+    pub(crate) tracker: Queue,
+    /// Timings, kept in `perf.log` next to the database.
+    pub(crate) perf: Arc<Perf>,
     /// Posters and screenshots, saved next to the database.
     images: Arc<ImageCache>,
 }
 
 impl AppState {
     pub fn new(db_path: &str, config: Option<Config>) -> anyhow::Result<Arc<Self>> {
+        Self::with_gaps(db_path, config, Gaps::default())
+    }
+
+    /// [`AppState::new`] with other request gaps, so tests don't wait for seconds.
+    pub(crate) fn with_gaps(
+        db_path: &str,
+        config: Option<Config>,
+        gaps: Gaps,
+    ) -> anyhow::Result<Arc<Self>> {
         let dir = std::path::Path::new(db_path)
             .parent()
             .unwrap_or(std::path::Path::new("."))
@@ -50,13 +64,15 @@ impl AppState {
             .as_ref()
             .map_or(config::DEFAULT_IMAGE_CACHE_MB, |c| c.image_cache_mb);
         let images = ImageCache::open(dir, tracker, cap_mb << 20)?;
+        let perf = Perf::beside(db_path);
         Ok(Arc::new(Self {
             images,
             db_path: db_path.into(),
             store: Mutex::new(Store::open(db_path)?),
             sync_lock: Mutex::new(()),
             config,
-            client: Mutex::new(None),
+            tracker: Queue::new(gaps, perf.clone()),
+            perf,
         }))
     }
 }
@@ -92,6 +108,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/torrents/{id}/refresh", post(refresh))
         .route("/api/torrents/{id}/history", get(history))
         .route("/api/activity", get(activity))
+        .route("/api/perf", get(perf_summary).post(perf_report))
         .with_state(state)
 }
 
@@ -462,17 +479,17 @@ async fn run_sync(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     // Separate connection so the UI stays responsive while sync waits between pages.
     let mut store = Store::open(&s.db_path)?;
     let before = {
-        let mut client = s.client.lock().await;
+        let mut client = s.tracker.peek().await;
         if client.is_none() {
             *client = Some(config::client(&store, cfg)?);
         }
         client.as_ref().expect("client was just set").requests()
     };
-    let mut source = SharedTracker::new(&s.client, cfg, tracker::Site::list_page);
+    let mut source = SharedTracker::new(&s.tracker, cfg, Kind::Sync, tracker::Site::list_page);
     let now = chrono::Utc::now().timestamp();
     let outcome = sync::run(&mut store, &mut source, HARD_MAX_PAGES, now).await;
     let requests = {
-        let client = s.client.lock().await;
+        let client = s.tracker.peek().await;
         let client = client.as_ref().expect("client was just set");
         store.set("cookies", &client.cookie_header())?;
         client.requests() - before // includes any details read between pages
@@ -510,33 +527,42 @@ async fn run_sync(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     }))
 }
 
-/// List pages read through the shared client, locked for one page at a time rather
-/// than for the whole sync: a download or details read waits for a page, not for the
-/// sync. The client's request gap still spaces every tracker request the same.
+/// List pages read through the shared client, which is taken for one page at a time
+/// rather than for the whole job: a details read waits for a page, not for the sync,
+/// and a download goes before the pages still to come (see `queue`).
 pub(crate) struct SharedTracker<'a> {
-    client: &'a Mutex<Option<Client>>,
+    tracker: &'a Queue,
     cfg: &'a Config,
+    /// What the pages are read for: `Kind::Sync`, `Kind::Top` and so on.
+    kind: Kind,
     /// Which list: `Site::list_page` or `Site::top_seeded_page`.
     page: fn(&tracker::Site, u32) -> String,
 }
 
 impl<'a> SharedTracker<'a> {
     pub(crate) fn new(
-        client: &'a Mutex<Option<Client>>,
+        tracker: &'a Queue,
         cfg: &'a Config,
+        kind: Kind,
         page: fn(&tracker::Site, u32) -> String,
     ) -> Self {
-        Self { client, cfg, page }
+        Self {
+            tracker,
+            cfg,
+            kind,
+            page,
+        }
     }
 }
 
 impl sync::PageSource for SharedTracker<'_> {
     async fn fetch_page(&mut self, n: u32) -> tracker::Result<bbt_domain::ListPage> {
-        let mut client = self.client.lock().await;
-        let client = client.as_mut().expect("client created before the sync");
-        let html = client
-            .fetch_html(&(self.page)(&self.cfg.site, n), &self.cfg.creds)
-            .await?;
+        let html = {
+            let mut turn = self.tracker.turn(self.kind, None).await;
+            turn.client()
+                .fetch_html(&(self.page)(&self.cfg.site, n), &self.cfg.creds)
+                .await?
+        }; // the tracker is free again
         Ok(parse_list_page(&html))
     }
 }
@@ -554,19 +580,20 @@ async fn refresh_top(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
         return Err(ApiError(StatusCode::CONFLICT, "a sync is running".into()));
     };
     let mut store = Store::open(&s.db_path)?;
-    let mut client = s.client.lock().await;
-    if client.is_none() {
-        *client = Some(config::client(&store, cfg)?);
+    {
+        let mut client = s.tracker.peek().await;
+        if client.is_none() {
+            *client = Some(config::client(&store, cfg)?);
+        }
     }
-    let client = client.as_mut().expect("client was just set");
     let now = chrono::Utc::now().timestamp();
-    let mut source = top::Tracker {
-        client: &mut *client,
-        creds: &cfg.creds,
-        site: &cfg.site,
-    };
+    // One turn with the client per page, like a sync, so a download isn't kept
+    // waiting for the whole list.
+    let mut source = SharedTracker::new(&s.tracker, cfg, Kind::Top, tracker::Site::top_seeded_page);
     let outcome = top::refresh(&mut store, &mut source, now).await;
-    store.set("cookies", &client.cookie_header())?;
+    if let Some(c) = s.tracker.peek().await.as_ref() {
+        store.set("cookies", &c.cookie_header())?;
+    }
     if let Ok(top::Outcome::Done { pages, count }) = &outcome {
         let end = chrono::Utc::now().timestamp();
         crate::activity::record(
@@ -739,14 +766,14 @@ async fn load_older(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     let now = chrono::Utc::now().timestamp();
     let mut store = Store::open(&s.db_path)?;
     {
-        let mut client = s.client.lock().await;
+        let mut client = s.tracker.peek().await;
         if client.is_none() {
             *client = Some(config::client(&store, cfg)?);
         }
     }
-    let mut source = SharedTracker::new(&s.client, cfg, tracker::Site::list_page);
+    let mut source = SharedTracker::new(&s.tracker, cfg, Kind::Older, tracker::Site::list_page);
     let result = older::load_one(&mut store, &mut source, now).await;
-    if let Some(c) = s.client.lock().await.as_ref() {
+    if let Some(c) = s.tracker.peek().await.as_ref() {
         store.set("cookies", &c.cookie_header())?;
     }
     let loaded = result?;
@@ -780,10 +807,19 @@ async fn load_older(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     }))
 }
 
-/// Fetch a torrent's details page through the shared client (respects the request gap).
-/// Read the torrent's details page from the tracker (one request) and save the
-/// live counts it shows. Screenshot links are left unresolved: see `fetch_details`.
-async fn read_details_page(s: &AppState, id: u64) -> Result<Details, ApiError> {
+/// Who a details page is read for: that decides its turn with the tracker client.
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    Screenshots,
+    Counts,
+    /// The page carries the download link, so it is the download's first request.
+    Download(&'a DownloadRun<'a>),
+}
+
+/// Read the torrent's details page from the tracker (one request, through the shared
+/// client) and save the live counts it shows. Screenshot links are left unresolved:
+/// see `fetch_details`.
+async fn read_details_page(s: &AppState, id: u64, reader: Reader<'_>) -> Result<Details, ApiError> {
     let Some(cfg) = s.config.as_ref() else {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -802,22 +838,23 @@ async fn read_details_page(s: &AppState, id: u64) -> Result<Details, ApiError> {
             })?
             .0
     };
-    let html = {
-        let mut guard = s.client.lock().await;
-        if guard.is_none() {
-            *guard = Some(config::client(&*s.store.lock().await, cfg)?);
+    let (result, cookies) = {
+        let mut turn = match reader {
+            Reader::Screenshots => s.tracker.turn(Kind::Details, Some(id)).await,
+            Reader::Counts => s.tracker.turn(Kind::Counts, Some(id)).await,
+            Reader::Download(run) => run.turn("details").await,
+        };
+        if turn.is_none() {
+            turn.put(config::client(&*s.store.lock().await, cfg)?);
         }
-        let client = guard.as_mut().expect("client was just set");
+        let client = turn.client();
         let result = client
             .fetch_html(&cfg.site.details_page(id, hash_id), &cfg.creds)
             .await;
-        s.store
-            .lock()
-            .await
-            .set("cookies", &client.cookie_header())?;
-        result
-    }?; // the tracker is free again
-    let details = parse_details_page(&html);
+        (result, client.cookie_header())
+    }; // the tracker is free again: saving the cookies doesn't keep the next asker waiting
+    s.store.lock().await.set("cookies", &cookies)?;
+    let details = parse_details_page(&result?);
     if let Some(c) = &details.counts {
         let now = chrono::Utc::now().timestamp();
         // the page is fresher than the last list sync
@@ -829,7 +866,7 @@ async fn read_details_page(s: &AppState, id: u64) -> Result<Details, ApiError> {
 /// The details page plus the images behind its screenshot links (image hosts, not the
 /// tracker), saved so the next look is served from the cache.
 async fn fetch_details(s: &AppState, id: u64) -> Result<Details, ApiError> {
-    let mut details = read_details_page(s, id).await?;
+    let mut details = read_details_page(s, id, Reader::Screenshots).await?;
     let base = &s
         .config
         .as_ref()
@@ -934,7 +971,7 @@ async fn refresh(State(s): State<Arc<AppState>>, Path(id): Path<u64>) -> ApiResu
         ));
     }
     // Only the counts are wanted: the image hosts behind the screenshots are not asked.
-    let d = read_details_page(&s, id).await?;
+    let d = read_details_page(&s, id, Reader::Counts).await?;
     Ok(Json(json!({ "counts": counts_json(&d) })))
 }
 
@@ -943,8 +980,11 @@ async fn download(
     State(s): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
+    // From here to the file this download's requests go before any other, and list
+    // reading waits (see `queue`).
+    let run = s.tracker.download(id);
     // Only the signed link is wanted: the image hosts behind the screenshots are not asked.
-    let d = read_details_page(&s, id).await?;
+    let d = read_details_page(&s, id, Reader::Download(&run)).await?;
     let path = d.download_path.ok_or_else(|| {
         ApiError(
             StatusCode::BAD_GATEWAY,
@@ -958,13 +998,14 @@ async fn download(
         .torrent_ref(id)?
         .map(|(_, t)| t)
         .unwrap_or_default();
-    let file = match fetch_torrent_file(&s, &path).await {
+    let file = match fetch_torrent_file(&run, &path).await {
         Ok(file) => file,
         Err(e) => {
             keep_unexpected_page(&s, id, &e);
             return Err(e.into());
         }
     };
+    run.done();
     let disposition = format!(
         "attachment; filename=\"tracker-{id}.torrent\"; filename*=UTF-8''{}.torrent",
         percent_encode(&title)
@@ -982,29 +1023,54 @@ async fn download(
     Ok(resp)
 }
 
-async fn fetch_torrent_file(s: &AppState, path: &str) -> tracker::Result<tracker::Download> {
+async fn fetch_torrent_file(
+    run: &DownloadRun<'_>,
+    path: &str,
+) -> tracker::Result<tracker::Download> {
     let step = {
-        let mut guard = s.client.lock().await;
-        guard
-            .as_mut()
-            .expect("client created by read_details_page")
-            .start_download(path)
-            .await?
+        let mut turn = run.turn("start").await;
+        turn.client().start_download(path).await?
     };
     match step {
         tracker::DownloadStep::File(file) => Ok(file),
         tracker::DownloadStep::Wait(pending) => {
-            // Release the tracker lock during the countdown so other downloads,
-            // details reads and sync pages can run while this timer ticks down.
-            tokio::time::sleep(pending.wait()).await;
-            let mut guard = s.client.lock().await;
-            guard
-                .as_mut()
-                .expect("client created by read_details_page")
-                .finish_download(&pending)
-                .await
+            // The client is free during the countdown, for other downloads and for
+            // details reads. List reading waits until this download is done.
+            run.countdown(pending.wait()).await;
+            let mut turn = run.turn("finish").await;
+            turn.client().finish_download(&pending).await
         }
     }
+}
+
+/// The timing log in short: what to look at when something was slow (see `perf`).
+async fn perf_summary(State(s): State<Arc<AppState>>) -> Json<Value> {
+    Json(s.perf.summary(chrono::Utc::now().timestamp()))
+}
+
+/// The browser sends a few timings at a time.
+const MAX_PERF_EVENTS: usize = 50;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PerfBody {
+    events: Vec<perf::Seen>,
+}
+
+/// Timings only the browser can measure, for the same log: Download clicks and slow
+/// pictures. Numbers only (see `perf::Seen`), so nothing else can be written.
+async fn perf_report(
+    State(s): State<Arc<AppState>>,
+    Json(body): Json<PerfBody>,
+) -> ApiResult<Value> {
+    if body.events.len() > MAX_PERF_EVENTS {
+        return Err(ApiError::bad_request("too many events at once"));
+    }
+    let logged = body.events.len();
+    for event in body.events {
+        s.perf.record(perf::Event::Browser(event));
+    }
+    Ok(Json(json!({ "logged": logged })))
 }
 
 /// The last page a download got instead of a file, saved next to the database.
@@ -1044,6 +1110,8 @@ fn percent_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::PageSource;
+    use crate::tracker::Client;
     use axum::body::Body;
     use axum::http::Request;
     use bbt_domain::ListedTorrent;
@@ -1051,6 +1119,12 @@ mod tests {
     use http_body_util::BodyExt;
     use sha2::Digest;
     use tower::ServiceExt;
+
+    /// Tests ask a tracker on this machine, so they need not space their requests.
+    const NO_GAPS: Gaps = Gaps {
+        download: std::time::Duration::ZERO,
+        other: std::time::Duration::ZERO,
+    };
 
     fn torrent(id: u64, at: i64) -> ListedTorrent {
         ListedTorrent {
@@ -1512,14 +1586,14 @@ mod tests {
             image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
             refresh: crate::refresh::Settings::off(),
         };
-        let state = AppState::new(db_path.to_str().unwrap(), Some(cfg)).unwrap();
+        let state = AppState::with_gaps(db_path.to_str().unwrap(), Some(cfg), NO_GAPS).unwrap();
         state
             .store
             .lock()
             .await
             .upsert_torrents(&[torrent(1, 100), torrent(2, 200)], 300)
             .unwrap();
-        *state.client.lock().await =
+        *state.tracker.peek().await =
             Some(Client::new(&base_url, "did", "dev", Some("uid=1"), Duration::ZERO).unwrap());
         let app = router(state);
 
@@ -1592,14 +1666,14 @@ mod tests {
             image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
             refresh: crate::refresh::Settings::off(),
         };
-        let state = AppState::new(db_path.to_str().unwrap(), Some(cfg)).unwrap();
+        let state = AppState::with_gaps(db_path.to_str().unwrap(), Some(cfg), NO_GAPS).unwrap();
         state
             .store
             .lock()
             .await
             .upsert_torrents(&[torrent(1, 100)], 300)
             .unwrap();
-        *state.client.lock().await =
+        *state.tracker.peek().await =
             Some(Client::new(&base_url, "did", "dev", Some("uid=1"), Duration::ZERO).unwrap());
 
         let req = Request::get("/api/torrents/1/download")
@@ -1611,5 +1685,279 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         let kept = std::fs::read_to_string(dir.path().join(UNEXPECTED_PAGE_FILE)).unwrap();
         assert_eq!(kept, PAGE);
+    }
+
+    /// A stand-in tracker on a local port: a details page with a signed download
+    /// link, the countdown page (one second), the file, and a list page. `seen` is
+    /// what it was asked, in order.
+    struct FakeTracker {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        state: Arc<AppState>,
+        dir: tempfile::TempDir,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeTracker {
+        async fn start() -> Self {
+            use std::collections::HashMap;
+            type Q = Query<HashMap<String, String>>;
+            let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            let note = |seen: &Arc<std::sync::Mutex<Vec<String>>>, what: String| {
+                seen.lock().unwrap().push(what)
+            };
+            let tracker_app = Router::new()
+                .route(
+                    "/details.php",
+                    get({
+                        let seen = seen.clone();
+                        move |Query(q): Q| {
+                            let id = q["id"].clone();
+                            note(&seen, format!("details:{id}"));
+                            async move {
+                                Html(format!(
+                                    r#"<a href="download.php?id={id}&amp;token=secret{id}">x</a>"#
+                                ))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/download.php",
+                    get({
+                        let seen = seen.clone();
+                        move |Query(q): Q| {
+                            let id = q["id"].clone();
+                            note(&seen, format!("gate:{id}"));
+                            async move {
+                                Html(format!(
+                                    r#"<html><body><a id="download-button" href="/getfile.php?id={id}&amp;token=secret{id}">wait</a><script>var s=0;</script></body></html>"#
+                                ))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/getfile.php",
+                    get({
+                        let seen = seen.clone();
+                        move |Query(q): Q| {
+                            let id = q["id"].clone();
+                            note(&seen, format!("file:{id}"));
+                            async move {
+                                (
+                                    [(header::CONTENT_TYPE, "application/x-bittorrent")],
+                                    format!("torrent-{id}"),
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/browse.php",
+                    get({
+                        let seen = seen.clone();
+                        move || {
+                            note(&seen, "list".into());
+                            async { Html("<html><body></body></html>") }
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, tracker_app).await.unwrap();
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("t.db");
+            let cfg = Config {
+                db_path: db_path.to_str().unwrap().into(),
+                base_url: base_url.clone(),
+                creds: tracker::Credentials {
+                    username: "u".into(),
+                    password: "p".into(),
+                },
+                site: tracker::Site::default(),
+                device_id: Some("dev".into()),
+                image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
+                refresh: crate::refresh::Settings::off(),
+            };
+            let state = AppState::with_gaps(db_path.to_str().unwrap(), Some(cfg), NO_GAPS).unwrap();
+            state
+                .store
+                .lock()
+                .await
+                .upsert_torrents(&[torrent(1, 100), torrent(2, 200)], 300)
+                .unwrap();
+            *state.tracker.peek().await = Some(
+                Client::new(
+                    &base_url,
+                    "did",
+                    "dev",
+                    Some("uid=1"),
+                    std::time::Duration::ZERO,
+                )
+                .unwrap(),
+            );
+            Self {
+                seen,
+                state,
+                dir,
+                server,
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn perf_log(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join(perf::FILE)).unwrap_or_default()
+        }
+    }
+
+    impl Drop for FakeTracker {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// The value of `key=` on a log line.
+    fn field(line: &str, key: &str) -> Option<u64> {
+        line.split(' ')
+            .find_map(|w| w.strip_prefix(&format!("{key}=")))
+            .and_then(|v| v.parse().ok())
+    }
+
+    #[tokio::test]
+    async fn list_reading_waits_for_a_download_and_both_are_timed() {
+        use std::time::Duration;
+
+        let t = FakeTracker::start().await;
+        let cfg = t.state.config.as_ref().unwrap();
+        let download = async {
+            let req = Request::get("/api/torrents/1/download")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router(t.state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.into_body().collect().await.unwrap().to_bytes()
+        };
+        // Asked while the download counts down, when the client itself is free.
+        let list_page = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            SharedTracker::new(&t.state.tracker, cfg, Kind::Watch, tracker::Site::list_page)
+                .fetch_page(0)
+                .await
+                .unwrap();
+        };
+        let (file, ()) = tokio::join!(download, list_page);
+        assert_eq!(&file[..], b"torrent-1");
+        assert_eq!(t.seen(), ["details:1", "gate:1", "file:1", "list"]);
+
+        let log = t.perf_log();
+        let lines: Vec<&str> = log.lines().collect();
+        let events: Vec<&str> = lines.iter().map(|l| l.split_once(' ').unwrap().1).collect();
+        let starts = [
+            "request kind=download step=details id=1 queue_ms=",
+            "request kind=download step=start id=1 queue_ms=",
+            "request kind=download step=finish id=1 queue_ms=",
+            "download id=1 total_ms=",
+            "request kind=watch queue_ms=",
+        ];
+        assert_eq!(events.len(), starts.len(), "{log}");
+        for (event, start) in events.iter().zip(starts) {
+            assert!(event.starts_with(start), "{event}");
+        }
+        let whole = lines[3];
+        assert_eq!(field(whole, "ok"), Some(1));
+        assert!(field(whole, "countdown_ms").unwrap() >= 1000, "{whole}");
+        assert!(field(whole, "total_ms").unwrap() >= 1000, "{whole}");
+        // The list page stood back for the rest of the countdown.
+        assert!(field(lines[4], "queue_ms").unwrap() >= 500, "{}", lines[4]);
+        // Nothing that could name the tracker or the torrent.
+        for secret in [
+            "secret",
+            "token",
+            "http",
+            "127.0.0.1",
+            "php",
+            "Sample",
+            "?",
+            "/",
+        ] {
+            assert!(!log.contains(secret), "{secret:?} in the log:\n{log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_logged_as_failed() {
+        let t = FakeTracker::start().await;
+        // Not in the database: no tracker request is made.
+        let req = Request::get("/api/torrents/9/download")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(t.state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(t.seen().is_empty());
+        let log = t.perf_log();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains(" download id=9 "), "{log}");
+        assert_eq!(field(log.trim(), "ok"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn top_takes_the_client_a_page_at_a_time() {
+        let t = FakeTracker::start().await;
+        let app = router(t.state.clone());
+        // The stand-in's list is empty, which the most seeded list never is: the read
+        // stops there. What matters is that it went through the queue as a top read.
+        let (st, _) = call(&app, "POST", "/api/top", None).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(t.seen(), ["list"]);
+        assert!(t.perf_log().contains(" request kind=top "));
+    }
+
+    #[tokio::test]
+    async fn the_browser_adds_its_timings_and_nothing_else() {
+        let (app, dir) = app().await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/perf",
+            Some(json!({"events": [
+                {"type": "click", "id": 1, "sent_ms": 4, "first_byte_ms": 7000, "saved_ms": 7010, "ok": true},
+                {"type": "image", "ms": 4200, "queued_ms": 3900},
+            ]})),
+        )
+        .await;
+        assert_eq!((st, v), (StatusCode::OK, json!({"logged": 2})));
+        let read = || std::fs::read_to_string(dir.path().join(perf::FILE)).unwrap();
+        let log = read();
+        assert!(log.contains(" click id=1 sent_ms=4 first_byte_ms=7000 saved_ms=7010 ok=1\n"));
+        assert!(log.contains(" image ms=4200 queued_ms=3900\n"));
+
+        for bad in [
+            json!({"events": [{"type": "click", "id": 1, "ok": true, "title": "Sample 1"}]}),
+            json!({"events": [{"type": "image", "ms": 4000, "url": "https://example.org/a.jpg"}]}),
+            json!({"events": [{"type": "image", "ms": "https://example.org/a.jpg"}]}),
+            json!({"events": [{"type": "note", "text": "example.org"}]}),
+            json!({"events": [], "from": "example.org"}),
+        ] {
+            let (st, _) = call(&app, "POST", "/api/perf", Some(bad.clone())).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        }
+        let many: Vec<Value> = (0..=MAX_PERF_EVENTS)
+            .map(|_| json!({"type": "image", "ms": 4000}))
+            .collect();
+        let (st, _) = call(&app, "POST", "/api/perf", Some(json!({ "events": many }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(read(), log, "a refused report wrote something");
+
+        let (st, v) = call(&app, "GET", "/api/perf", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["lines"], 2);
+        assert_eq!(v["by_event"]["click"]["first_byte_ms"]["max"], 7000);
+        assert_eq!(v["by_event"]["image"]["n"], 1);
+        assert_eq!(v["kept_days"], 3);
     }
 }
