@@ -188,6 +188,20 @@ main.mixed .card[data-state=viewed]{opacity:.72}
 /* Over the list, not a column beside it: opening it leaves the list its full width. */
 .drawer{position:fixed;top:0;right:0;bottom:0;z-index:10;width:380px;background:var(--panel);border-left:1px solid var(--line);box-shadow:-12px 0 40px #000a;transform:translateX(100%);visibility:hidden;transition:transform .2s ease,visibility 0s linear .2s}
 .drawer.open{transform:none;visibility:visible;transition:transform .2s ease}
+/* With room to spare, details sit beside the list as a column instead of covering it
+   (narrower screens keep it on top, so the list stays at least 500px wide). */
+@media (min-width:1100px){
+  body:has(.drawer.open){grid-template-columns:220px minmax(0,1fr) 380px;grid-template-areas:"rail top drawer" "rail main drawer" "rail bar drawer"}
+  .drawer{display:none}
+  .drawer.open{display:block;position:static;grid-area:drawer;width:auto;min-height:0;box-shadow:none;transition:none}
+  /* the bins have less room beside it: the compact layout, as on narrower screens */
+  body:has(.drawer.open) .bin{grid-template-columns:auto 1fr;grid-template-areas:"k c" "l l";gap:4px 8px;padding:8px 10px}
+  body:has(.drawer.open) .bin kbd{grid-area:k}
+  body:has(.drawer.open) .bin .count{grid-area:c;justify-self:end;font-size:18px;line-height:1}
+  body:has(.drawer.open) .bin .lbl{grid-area:l;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  body:has(.drawer.open) .bin .lbl small{display:none}
+  body:has(.drawer.open) .target{width:110px}
+}
 .drawer .in{height:100%;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:14px}
 .drawer header{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)}
 .drawer .close{border:0;background:none;display:grid;place-items:center;color:var(--muted);width:44px;height:44px;margin:-12px -12px -12px 0;border-radius:var(--r-s)}

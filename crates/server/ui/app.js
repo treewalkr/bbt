@@ -602,7 +602,9 @@ function showRelease(it) {
   showView("all");
 }
 function openDrawer(id, {delay = 0, focus = false} = {}) {
+  const was = $("#drawer").classList.contains("open");
   S.drawer = id; $("#drawer").classList.add("open");
+  if (!was) scrollFocus(); // beside the list it narrows it, which moves the posters around
   clearTimeout(followT);
   peekDetails(id).then(hit => {
     if (hit || S.drawer !== id || detailsBusy.has(id)) return;
@@ -673,7 +675,9 @@ function detailsChanged(id) {
 }
 function closeDrawer() {
   const inside = $("#drawer").contains(document.activeElement);
+  const was = $("#drawer").classList.contains("open");
   clearTimeout(followT); S.drawer = null; $("#drawer").classList.remove("open");
+  if (was) scrollFocus();
   if (inside) main.focus({preventScroll: true});
 }
 
