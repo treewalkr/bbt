@@ -21,7 +21,7 @@
 <body class="blur">
 
 <aside class="rail" id="rail" aria-label="Library">
-  <div class="brand"><b>bbt</b><span>Torrent inbox</span><button class="railclose" id="railClose" aria-label="Close lists"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <div class="brand"><b>bbt</b><span>Torrent inbox</span><button class="railhide" id="railHide" aria-label="Hide the sidebar"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button><button class="railclose" id="railClose" aria-label="Close lists"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
   <nav class="nav" id="views" aria-label="Lists"><h2>Lists</h2></nav>
   <div class="cats" id="cats" hidden><h2>Categories</h2></div>
   <div class="sync" aria-live="polite">
@@ -68,6 +68,7 @@
   </div>
   <button class="iconbtn" id="helpBtn" title="Keyboard shortcuts (?)">?</button>
   </div>
+  <button class="iconbtn toolsbtn" id="toolsBtn" aria-controls="tools" aria-expanded="true" aria-label="Minimize the toolbar"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
 </header>
 
 <main id="main" tabindex="-1" aria-label="Torrents"></main>
@@ -201,6 +202,8 @@
       <button type="button" class="kb" data-k="open"></button><span>Open details, or Enter</span>
       <button type="button" class="kb" data-k="site"></button><span>Open on the tracker</span>
       <button type="button" class="kb" data-k="search"></button><span>Search</span>
+      <button type="button" class="kb" data-k="rail"></button><span>Hide or show the sidebar</span>
+      <button type="button" class="kb" data-k="tools"></button><span>Minimize or show the toolbar</span>
     </div></section>
     <section><h4>Sort, then move to the next</h4><div class="keys">
       <button type="button" class="kb" data-k="viewed"></button><span>Viewed</span>

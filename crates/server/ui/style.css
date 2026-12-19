@@ -54,7 +54,7 @@ main:focus{outline:none}
 .field{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
 .field:has(:disabled){opacity:.45;cursor:not-allowed}
 .field select,.field input[type=date],.search input{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-s);padding:5px 8px;font-size:13px}
-.search{flex:1 1 200px;min-width:160px}
+.search{flex:1 1 160px;min-width:160px}
 .search input{width:100%}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:var(--r-s);overflow:hidden}
 .seg button{border:0;background:var(--panel);padding:5px 10px;font-size:13px;color:var(--muted)}
@@ -535,6 +535,40 @@ main.blind .row.focus .bar{background:transparent}
 .touch .sw-reveal{min-height:44px}
 .touch .set label{min-height:44px;display:flex;align-items:center}
 .touch dialog .foot button{min-height:44px;min-width:64px}
+/* No scrollbars anywhere: everything still scrolls by wheel, trackpad, keys and touch. */
+*{scrollbar-width:none}
+*::-webkit-scrollbar{display:none}
+
+/* Hiding the sidebar on wide screens: the Lists button opens it over the list, as on phones. */
+.railhide{display:grid;place-items:center;align-self:center;margin-left:auto;width:32px;height:32px;border:0;background:none;color:var(--muted);border-radius:var(--r-s)}
+.railhide:hover{color:var(--text);background:var(--raise)}
+@media (max-width:760px){.railhide{display:none}}
+@media (min-width:761px){
+  body.norail{grid-template-columns:minmax(0,1fr);grid-template-areas:"top" "main" "bar"}
+  body.norail .rail{display:none}
+  body.norail .rail.open{display:flex;position:fixed;top:0;bottom:0;left:0;width:260px;z-index:15;box-shadow:12px 0 40px #000a}
+  body.norail #railBtn{display:inline-flex;align-items:center}
+}
+/* Minimizing the toolbar leaves one line: the search box and the button to bring it back. */
+.toolsbtn{display:grid;place-items:center;padding:5px;color:var(--muted)}
+.toolsbtn:hover{color:var(--text)}
+.toolsbtn .ico{transition:transform .15s}
+@media (max-width:760px){.toolsbtn{display:none}}
+@media (min-width:761px){
+  /* in the top-right corner, so it never takes a line of its own */
+  .top{position:relative;padding-right:60px}
+  .toolsbtn{position:absolute;top:14px;right:18px}
+  body.notools .tools{display:none}
+  body.notools .top{flex-wrap:nowrap;padding-top:8px;padding-bottom:8px}
+  body.notools .toolsbtn{top:50%;transform:translateY(-50%)}
+  body.notools .toolsbtn .ico{transform:rotate(180deg)}
+}
+/* Without the sidebar there is room for the details beside the list from 880px. */
+@media (min-width:880px){
+  body.norail:has(.drawer.open){grid-template-columns:minmax(0,1fr) 380px;grid-template-areas:"top drawer" "main drawer" "bar drawer"}
+  body.norail .drawer{display:none}
+  body.norail .drawer.open{display:block;position:static;grid-area:drawer;width:auto;min-height:0;box-shadow:none;transition:none}
+}
 /* The rail is a sheet on phones: give it a way out besides the scrim. */
 .railclose{display:none}
 @media (max-width:760px){

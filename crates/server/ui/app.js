@@ -21,7 +21,7 @@ const MARKS = {
 const KEY_DEFAULTS = {
   next:"j", prev:"k", open:"l", site:"o", search:"/",
   viewed:"1", view_later:"2", download_later:"3", downloaded:"4", unmark:"0", bulk:"!", undo:"u",
-  rate:"r", select:"x", blur:"b", titles:"t", help:"?", swipe:"s", review:"i",
+  rate:"r", select:"x", blur:"b", titles:"t", help:"?", swipe:"s", review:"i", rail:"[", tools:"]",
   lbPrev:"h", lbNext:"l", lbReveal:"v", lbFull:"f",
 };
 // The viewer has its own keys, so a key can mean one thing there and another in the list.
@@ -2122,6 +2122,40 @@ function setRail(on) {
   if (on) $("#views [aria-current=true]")?.focus();
 }
 $("#railBtn").onclick = () => setRail(true);
+// Wide screens can hide the sidebar for good (remembered); the Lists button then opens it
+// over the list, as on phones, and the details sit beside the list on narrower windows.
+const RAIL_HIDDEN = "bbt_rail_hidden";
+const railHidden = () => document.body.classList.contains("norail");
+function setRailHidden(on) {
+  document.body.classList.toggle("norail", on);
+  on ? localStorage.setItem(RAIL_HIDDEN, "1") : localStorage.removeItem(RAIL_HIDDEN);
+  setRail(false); renderRailHide(); scrollFocus();
+}
+function renderRailHide() {
+  const label = railHidden() ? "Keep the sidebar open" : "Hide the sidebar";
+  $("#railHide").ariaLabel = label; $("#railHide").title = `${label} (${keyOf("rail")})`;
+}
+function toggleRail() {
+  if (matchMedia("(max-width:760px)").matches) setRail(!$("#rail").classList.contains("open")); // a sheet on phones
+  else setRailHidden(!railHidden());
+}
+document.body.classList.toggle("norail", localStorage.getItem(RAIL_HIDDEN) === "1");
+$("#railHide").onclick = () => setRailHidden(!railHidden());
+// The toolbar can shrink to the search box on wide screens (remembered); its keys still work.
+// Phones fold it behind View already.
+const TOOLS_MIN = "bbt_tools_min";
+const toolsMin = () => document.body.classList.contains("notools");
+function setToolsMin(on) {
+  document.body.classList.toggle("notools", on);
+  on ? localStorage.setItem(TOOLS_MIN, "1") : localStorage.removeItem(TOOLS_MIN);
+  renderToolsBtn(); scrollFocus();
+}
+function renderToolsBtn() {
+  const b = $("#toolsBtn"), label = toolsMin() ? "Show the toolbar" : "Minimize the toolbar";
+  b.ariaLabel = label; b.title = `${label} (${keyOf("tools")})`; b.ariaExpanded = String(!toolsMin());
+}
+document.body.classList.toggle("notools", localStorage.getItem(TOOLS_MIN) === "1");
+$("#toolsBtn").onclick = () => setToolsMin(!toolsMin());
 $("#railClose").onclick = () => { setRail(false); $("#railBtn").focus(); };
 $("#scrim").onclick = () => setRail(false);
 $("#moreBtn").onclick = () => { const on = $(".top").classList.toggle("more"); $("#moreBtn").ariaExpanded = String(on); };
@@ -2371,6 +2405,8 @@ document.addEventListener("keydown", e => {
   else if (hit("help", e)) $("#help").showModal();
   else if (hit("swipe", e)) openSwipe();
   else if (hit("review", e)) openReview();
+  else if (hit("rail", e)) toggleRail();
+  else if (hit("tools", e) && !matchMedia("(max-width:760px)").matches) setToolsMin(!toolsMin());
 });
 
 /* ===== key editor (in the Keyboard dialog) ===== */
@@ -2379,7 +2415,7 @@ const ACTION_NAMES = {
   next:"Next torrent", prev:"Previous torrent", open:"Open details", site:"Open on the tracker", search:"Search",
   viewed:"Viewed", view_later:"View later", download_later:"Download later", downloaded:"Downloaded",
   unmark:"Back to New", bulk:"Mark the day viewed", undo:"Undo", rate:"Rate", select:"Select",
-  blur:"Blur posters", titles:"Blur titles", help:"Keyboard help", swipe:"Swipe mode", review:"Image review",
+  blur:"Blur posters", titles:"Blur titles", help:"Keyboard help", swipe:"Swipe mode", review:"Image review", rail:"Hide or show the sidebar", tools:"Minimize or show the toolbar",
   lbPrev:"Previous screenshot", lbNext:"Next screenshot", lbReveal:"Show a blurred screenshot", lbFull:"Full size or fit",
 };
 function saveKeys() {
@@ -2404,6 +2440,7 @@ function renderKeys() {
   $("#vSwipe").title = `Swipe through new torrents (${keyOf("swipe")})`;
   $("#vReview").title = `Review images one at a time (${keyOf("review")})`;
   irRenderKeys();
+  renderRailHide(); renderToolsBtn();
   swHint();
   renderBins();
   if (S.drawer) renderDrawer();
