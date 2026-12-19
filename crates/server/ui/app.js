@@ -534,13 +534,16 @@ function shotsNote(id) {
 }
 // Rebuilding a panel recreates its images, which then flash and shift the layout while
 // they load again: the ones already showing are put back instead.
+const imgAt = i => i.getAttribute("src") ?? i.dataset.src;
 function setHTML(el, html) {
-  const old = new Map([...el.querySelectorAll("img")].map(i => [i.src, i]));
+  const old = new Map([...el.querySelectorAll("img")].map(i => [imgAt(i), i]));
   el.innerHTML = html;
   for (const img of el.querySelectorAll("img")) {
-    const o = old.get(img.src);
-    if (o) { img.replaceWith(o); old.delete(img.src); }
+    const o = old.get(imgAt(img));
+    if (o) { img.replaceWith(o); old.delete(imgAt(img)); }
   }
+  old.forEach(dropImg); // gone: they stop loading, so they don't hold up the new ones
+  queueShots(el);
 }
 function renderDrawer() {
   const it = S.items.find(i => i.id === S.drawer);
@@ -549,7 +552,7 @@ function renderDrawer() {
   const d = detailsCache.get(it.id);
   const shots = !d ? shotsNote(it.id)
     : d.error ? `<p class="err" title="${esc(d.error)}">Couldn't get screenshots${/disabled/.test(d.error) ? " because tracker access is off (check .env)." : /not in the database/.test(d.error) ? " because this torrent is no longer in bbt." : `. ${esc(d.error)}`} <button class="linkbtn" data-act="retry">Try again</button></p>`
-    : d.images.length ? `<div class="shots">${d.images.map((u, i) => `<a href="${esc(u)}" data-shot="${i}" aria-label="View screenshot ${i + 1} of ${d.images.length}"><img src="${esc(pic(u))}" alt="" loading="lazy" referrerpolicy="no-referrer"></a>`).join("")}</div>`
+    : d.images.length ? `<div class="shots">${d.images.map((u, i) => `<a href="${esc(u)}" data-shot="${i}" aria-label="View screenshot ${i + 1} of ${d.images.length}"><img data-src="${esc(pic(u))}" alt="" referrerpolicy="no-referrer"></a>`).join("")}</div>`
     : `<p class="note">No screenshots on tracker for this torrent.</p>`;
   setHTML($("#drawerIn"), `<header><span>${catsOn() ? esc(CATS[it.category] ?? `Category ${it.category}`) + " " : ""}<span style="color:var(--faint)">#${it.id}</span></span><button class="close" aria-label="Close details" data-act="close"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
   <div class="big">${poster(it)}<div style="display:flex;flex-direction:column;gap:10px"><h4 tabindex="-1">${esc(clean(it.title))}</h4>
@@ -620,9 +623,11 @@ function openDrawer(id, {delay = 0, focus = false} = {}) {
 function prefetchAround(id) {
   const i = flat.findIndex(x => x.id === id);
   if (i < 0) return;
-  for (const it of [flat[i + 1], flat[i - 1], flat[i + 2]]) {
-    if (it) peekDetails(it.id).then(hit => { if (hit) detailsCache.get(it.id)?.images?.forEach(preload); });
-  }
+  const near = [flat[i + 1], flat[i - 1], flat[i + 2]].filter(Boolean);
+  // Only what shows at the top of their details; the rest loads as it is scrolled to.
+  const want = () => { if (S.drawer === id) preloadNext("drawer", byTurns(near.map(it => [posterUrl(it), ...(detailsCache.get(it.id)?.images ?? [])]), 6)); };
+  want();
+  for (const it of near) peekDetails(it.id).then(hit => { if (hit) want(); });
 }
 // Screenshots the server saved earlier: answered at once and never a tracker request.
 const peekMiss = new Set();
@@ -676,7 +681,7 @@ function detailsChanged(id) {
 function closeDrawer() {
   const inside = $("#drawer").contains(document.activeElement);
   const was = $("#drawer").classList.contains("open");
-  clearTimeout(followT); S.drawer = null; $("#drawer").classList.remove("open");
+  clearTimeout(followT); S.drawer = null; $("#drawer").classList.remove("open"); wants.delete("drawer");
   if (was) scrollFocus();
   if (inside) main.focus({preventScroll: true});
 }
@@ -1059,20 +1064,78 @@ function swCardHTML(it, under) {
 // Preload the next few cards: their details (one tracker page each, one at a time, after
 // the current card's) and every screenshot (image hosts, not the tracker).
 const swBuffer = () => Math.max(0, Math.min(5, +(localStorage.getItem("bbt_sw_buffer") ?? 2) || 0));
-const preloaded = new Set();
 const ratios = new Map(); // image address -> width / height, once the browser has the picture
-function preload(url) {
-  if (!url || preloaded.has(url)) return;
-  preloaded.add(url);
-  const im = new Image();
-  im.onload = () => { if (im.naturalWidth) ratios.set(url, im.naturalWidth / im.naturalHeight); };
-  im.src = pic(url);
+/* Pictures fetched before they are shown, a couple at a time. The browser opens only six
+   connections to bbt, so asking for a whole torrent's screenshots at once (some have hundreds)
+   made every other picture, the one on screen included, wait behind them. Each caller now says
+   what it will show next, in order; a newer list replaces its older one, so moving on never
+   waits behind pictures nobody is looking at. Screenshots in the details panel wait the same
+   way (data-src) until they are scrolled near, and go before anything fetched ahead. Four at
+   most at once, so the lists' own requests always find a free connection. The picture on a
+   card or in the viewer loads directly, beside these. */
+const IMG_MAX = 4, AHEAD_MAX = 2;
+const preloaded = new Set(); // fetched or being fetched
+const wants = new Map(); // caller -> addresses still to fetch, most wanted first
+const nearShots = new Set(); // screenshots scrolled near, waiting to load
+const imgBusy = new Map(); // picture loading -> what it fetches for (shot or ahead)
+const shotSeen = new IntersectionObserver(es => {
+  for (const e of es) e.isIntersecting ? nearShots.add(e.target) : nearShots.delete(e.target);
+  pumpAhead();
+}, {root: $("#drawerIn"), rootMargin: "300px 0px"});
+function queueShots(el) {
+  for (const img of el.querySelectorAll("img[data-src]")) shotSeen.observe(img);
 }
+function dropImg(img) {
+  shotSeen.unobserve(img); nearShots.delete(img);
+  if (!imgBusy.delete(img)) return;
+  img.onload = img.onerror = null; img.removeAttribute("src"); // stops the transfer
+  pumpAhead();
+}
+function preloadNext(who, urls) {
+  wants.set(who, urls.filter(u => u && !preloaded.has(u)));
+  pumpAhead();
+}
+function startImg(img, src, kind, done) {
+  imgBusy.set(img, kind);
+  img.onload = img.onerror = () => { img.onload = img.onerror = null; imgBusy.delete(img); done?.(); pumpAhead(); };
+  img.src = src;
+}
+function pumpAhead() {
+  while (imgBusy.size < IMG_MAX) {
+    const shot = nearShots.values().next().value;
+    if (shot) {
+      nearShots.delete(shot); shotSeen.unobserve(shot);
+      const src = shot.dataset.src; delete shot.dataset.src;
+      startImg(shot, src, "shot");
+      continue;
+    }
+    if ([...imgBusy.values()].filter(k => k === "ahead").length >= AHEAD_MAX) return;
+    let url;
+    for (const [who, list] of wants) {
+      while (list.length && preloaded.has(list[0])) list.shift();
+      if (list.length) { url = list.shift(); wants.delete(who); wants.set(who, list); break; } // the callers take turns
+    }
+    if (!url) return;
+    preloaded.add(url);
+    const im = new Image();
+    startImg(im, pic(url), "ahead", () => { if (im.naturalWidth) ratios.set(url, im.naturalWidth / im.naturalHeight); });
+  }
+}
+// The next pictures of each torrent in turn: the first few of every one before the rest of any.
+function byTurns(lists, cap = Infinity) {
+  const out = [], n = Math.min(cap, Math.max(0, ...lists.map(l => l.length)));
+  for (let i = 0; i < n; i++) for (const l of lists) if (i < l.length) out.push(l[i]);
+  return out;
+}
+// The pictures after the one showing, then round to the ones before it.
+const fromHere = (slides, i) => [...slides.slice(i + 1), ...slides.slice(0, i)];
 function swPrefetch() {
   // Either mode: the torrent on screen first, then the next few (irAhead in image review).
   const ahead = SW.open ? swPile().slice(0, 1 + swBuffer()) : IR.open ? irAhead() : null;
   if (!ahead) return;
-  for (const it of ahead.slice(1)) { swSlides(it).forEach(preload); peekDetails(it.id); }
+  for (const it of ahead.slice(1)) peekDetails(it.id);
+  const here = SW.open ? fromHere(swSlides(ahead[0]), SW.photo) : IR.open && irCur() ? fromHere(irSlides(IR.ti), IR.ii) : [];
+  preloadNext("stage", byTurns([here, ...ahead.slice(1).map(swSlides)]));
   const now = detailsCache.get(ahead[0]?.id);
   if (SW.pf || SW.pfStop || !now || now.error) return; // the card on screen goes first, and an error stops it
   const next = ahead.slice(1).find(it => !detailsCache.has(it.id) && !detailsBusy.has(it.id));
@@ -1100,7 +1163,6 @@ function renderSwMedia() {
   ${slides.length > 1 ? `<div class="sw-bars" aria-hidden="true">${slides.map((_, i) => `<i class="${i === SW.photo ? "on" : ""}"></i>`).join("")}</div>` : ""}${note}
   ${url ? `<button class="sw-zoom" data-sw="zoom" aria-label="View full screen"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-6 6M4 20l6-6"/></svg></button>` : ""}
   ${url && swBlurred() ? `<button class="sw-reveal" data-sw="reveal">${touch() ? "Show" : `Show (${esc(keyOf("lbReveal"))})`}</button>` : ""}`);
-  slides.forEach(preload);
   swPrefetch();
 }
 function swHint() {
@@ -1152,7 +1214,7 @@ async function openSwipe() {
 }
 function closeSwipe() {
   if (!SW.open) return;
-  SW.open = false; clearTimeout(SW.fetchT); armRate(false);
+  SW.open = false; clearTimeout(SW.fetchT); armRate(false); wants.delete("stage");
   $("#swipe").hidden = true; $("#vSwipe").ariaPressed = "false"; $("#swDeck").innerHTML = "";
   $(".top").classList.remove("more"); $("#moreBtn").ariaExpanded = "false";
   const next = swPile()[0]; if (next) S.focus = next.id;
@@ -1617,7 +1679,6 @@ function irRenderStage() {
       ${err ? '<button type="button" class="ir-retry" data-ir="retry">Try again</button>' : ""}
       <span class="ir-stamp k" aria-hidden="true">KEEP</span><span class="ir-stamp s" aria-hidden="true">SKIP</span></div>
       ${waiting && d ? `<span class="ir-note${busy ? " fetching" : ""}">${busy === "tracker" ? "Fetching screenshots from the tracker…" : busy === "load" ? "Loading screenshots…" : "Waiting for its screenshots…"}</span>` : ""}`;
-    s.forEach(preload);
   }
   setHTML($("#irFrame"), html);
   if (kind === "images") {
@@ -1828,7 +1889,7 @@ function irRequestClose() {
 $("#irLeave").addEventListener("close", () => { if ($("#irLeave").returnValue === "leave") closeReview(); });
 async function closeReview() {
   if (!IR.open) return;
-  IR.open = false; ++IR.run; ++IR.warmRun;
+  IR.open = false; ++IR.run; ++IR.warmRun; wants.delete("stage");
   clearTimeout(IR.fetchT); clearTimeout(IR.sumT); clearTimeout(IR.verT);
   Object.assign(IR, {busy:false, drag:false, pending:false, applying:false, fetchFor:null});
   $("#review").hidden = true; $("#vReview").ariaPressed = "false";

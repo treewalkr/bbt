@@ -348,7 +348,7 @@ dialog .foot button{border:1px solid var(--line);background:var(--raise);border-
 .blur .drawer .big .poster img{filter:blur(14px)}
 .shots{grid-template-columns:repeat(2,1fr)}
 .shots a{display:block;border-radius:var(--r-s);overflow:hidden;background:var(--raise)}
-.shots img{display:block;width:100%;height:auto}
+.shots img{display:block;width:100%;height:auto;aspect-ratio:auto 16/9} /* a screenshot not loaded yet still takes its room */
 .blur .shots img{filter:blur(12px)}
 .banner{grid-column:1/-1;background:#5A2333;color:#FFD9E2;padding:8px 20px;font-size:13px}
 .sync .prog.busy i{width:35%;animation:slide 1.2s ease-in-out infinite}
