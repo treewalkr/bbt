@@ -60,10 +60,7 @@ pub(crate) enum Value<'a> {
 impl<'a> Value<'a> {
     pub(crate) fn get(&self, key: &str) -> Option<&Value<'a>> {
         match self {
-            Value::Dict(d) => d
-                .iter()
-                .find(|(k, _)| *k == key.as_bytes())
-                .map(|(_, v)| v),
+            Value::Dict(d) => d.iter().find(|(k, _)| *k == key.as_bytes()).map(|(_, v)| v),
             _ => None,
         }
     }
@@ -223,7 +220,9 @@ pub fn parse(data: &[u8]) -> Result<Metainfo> {
                 let attr = f.get("attr").and_then(Value::bytes).unwrap_or_default();
                 let pad = attr.contains(&b'p')
                     || parts[0] == ".pad"
-                    || parts.last().is_some_and(|p| p.starts_with("_____padding_file_"));
+                    || parts
+                        .last()
+                        .is_some_and(|p| p.starts_with("_____padding_file_"));
                 Ok(File {
                     path: format!("{name}/{}", parts.join("/")),
                     length,
@@ -272,7 +271,12 @@ pub(crate) mod testing {
 
     /// [`torrent`] with every byte of the piece hashes set to `content`, so two
     /// torrents can stand for the same data or for different data.
-    pub fn torrent_of(name: &str, files: &[(&[&str], u64)], single_len: u64, content: u8) -> Vec<u8> {
+    pub fn torrent_of(
+        name: &str,
+        files: &[(&[&str], u64)],
+        single_len: u64,
+        content: u8,
+    ) -> Vec<u8> {
         const PIECE: u64 = 262_144;
         let s = |t: &str| format!("{}:{t}", t.len());
         let mut info = String::from("d");
@@ -286,10 +290,16 @@ pub(crate) mod testing {
             }
             info += "e";
         }
-        let total = files.iter().map(|(_, len)| len).sum::<u64>() + if files.is_empty() { single_len } else { 0 };
+        let total = files.iter().map(|(_, len)| len).sum::<u64>()
+            + if files.is_empty() { single_len } else { 0 };
         let hashes = vec![content; total.div_ceil(PIECE) as usize * 20];
-        info += &format!("4:name{}12:piece lengthi{PIECE}e6:pieces{}:", s(name), hashes.len());
-        let mut out = format!("d8:announce{}4:info", s("http://tracker.test/announce")).into_bytes();
+        info += &format!(
+            "4:name{}12:piece lengthi{PIECE}e6:pieces{}:",
+            s(name),
+            hashes.len()
+        );
+        let mut out =
+            format!("d8:announce{}4:info", s("http://tracker.test/announce")).into_bytes();
         out.extend_from_slice(info.as_bytes());
         out.extend_from_slice(&hashes);
         out.extend_from_slice(b"ee");
@@ -369,10 +379,16 @@ mod tests {
         assert_eq!(parse(b"<html>").unwrap_err(), Error::Malformed);
         assert_eq!(parse(b"").unwrap_err(), Error::Malformed);
         assert_eq!(parse(b"de").unwrap_err(), Error::Missing("info"));
-        assert_eq!(parse(b"d4:infod4:name1:aee").unwrap_err(), Error::Missing("piece length"));
+        assert_eq!(
+            parse(b"d4:infod4:name1:aee").unwrap_err(),
+            Error::Missing("piece length")
+        );
         let deep = "l".repeat(100_000);
         assert_eq!(parse(deep.as_bytes()).unwrap_err(), Error::Malformed);
-        assert_eq!(parse(b"d4:info99999999999999999999:x").unwrap_err(), Error::Malformed);
+        assert_eq!(
+            parse(b"d4:info99999999999999999999:x").unwrap_err(),
+            Error::Malformed
+        );
     }
 
     #[test]
@@ -381,6 +397,9 @@ mod tests {
             let data = torrent("Show", &[(&[bad, "x"], 1)], 0);
             assert_eq!(parse(&data).unwrap_err(), Error::UnsafePath, "{bad:?}");
         }
-        assert_eq!(parse(&torrent("..", &[], 1)).unwrap_err(), Error::UnsafePath);
+        assert_eq!(
+            parse(&torrent("..", &[], 1)).unwrap_err(),
+            Error::UnsafePath
+        );
     }
 }

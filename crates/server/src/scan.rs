@@ -37,6 +37,73 @@ pub fn default_client_dir() -> Option<PathBuf> {
     .find(|dir| dir.join("Torrents").is_dir() || dir.join("torrents").is_dir())
 }
 
+/// The client counts what it has of a torrent in blocks of this many bytes, from the
+/// torrent's first byte to its last.
+const BLOCK: u64 = 16 * 1024;
+
+/// How much of a torrent the client's record says it has.
+#[derive(Debug, Default, PartialEq)]
+enum Have {
+    /// The record doesn't say.
+    #[default]
+    Unknown,
+    All,
+    Nothing,
+    /// A bit for each block, the first block in the top bit of the first byte. The
+    /// client leaves off the bytes after the last block it has.
+    Blocks(Vec<u8>),
+}
+
+impl Have {
+    fn read(progress: Option<&Value>) -> Self {
+        let word = |key: &str| progress.and_then(|p| p.get(key)).and_then(Value::bytes);
+        match word("blocks") {
+            Some(b"all") => Have::All,
+            Some(b"none") => Have::Nothing,
+            Some(bits) => Have::Blocks(bits.to_vec()),
+            // Records written by old versions of the client.
+            None if word("have") == Some(b"all") => Have::All,
+            None => Have::Unknown,
+        }
+    }
+}
+
+/// The files the client has not finished, by their place in the torrent; `None` when
+/// its record doesn't say. A file is finished when the client has every piece that
+/// holds a part of it: a piece is the least the client can check, and a piece at
+/// either end of a file can run into the file beside it.
+fn unfinished(meta: &Metainfo, have: &Have) -> Option<Vec<u32>> {
+    let total = meta.size();
+    let bits: &[u8] = match have {
+        Have::Unknown => return None,
+        Have::All => return Some(Vec::new()),
+        Have::Nothing => &[],
+        // More blocks than the torrent has: not a record of this torrent.
+        Have::Blocks(bits) if bits.len() as u64 > total.div_ceil(BLOCK).div_ceil(8) => {
+            return None;
+        }
+        Have::Blocks(bits) => bits,
+    };
+    let has = |block: u64| {
+        let byte = bits.get((block / 8) as usize);
+        byte.is_some_and(|b| b & (0x80 >> (block % 8)) != 0)
+    };
+    let piece = meta.piece_length.max(1);
+    let (mut left, mut start) = (Vec::new(), 0);
+    for (idx, file) in meta.files.iter().enumerate() {
+        let end = start + file.length;
+        if file.length > 0 {
+            let first = start / piece * piece;
+            let last = end.div_ceil(piece).saturating_mul(piece).min(total) - 1;
+            if !(first / BLOCK..=last / BLOCK).all(has) {
+                left.push(idx as u32);
+            }
+        }
+        start = end;
+    }
+    Some(left)
+}
+
 /// What the client's own record of a torrent says.
 #[derive(Debug, Default, PartialEq)]
 struct Resume {
@@ -48,15 +115,20 @@ struct Resume {
     files: Vec<String>,
     unwanted: Vec<u32>,
     added_at: Option<i64>,
+    /// When the client last finished the files it was asked for. It may have been
+    /// asked for more since, or have lost some.
     done_at: Option<i64>,
-    complete: bool,
+    have: Have,
 }
 
 fn parse_resume(data: &[u8]) -> Option<Resume> {
     let top = metainfo::decode(data).ok()?;
-    let time = |key: &str| top.get(key).and_then(Value::uint).filter(|t| *t > 0).map(|t| t as i64);
-    let done_at = time("done-date");
-    let all = top.get("progress").and_then(|p| p.get("blocks")).and_then(Value::bytes) == Some(b"all");
+    let time = |key: &str| {
+        top.get(key)
+            .and_then(Value::uint)
+            .filter(|t| *t > 0)
+            .map(|t| t as i64)
+    };
     Some(Resume {
         folder: PathBuf::from(top.get("destination")?.text()?),
         name: top.get("name").and_then(Value::text),
@@ -74,10 +146,8 @@ fn parse_resume(data: &[u8]) -> Option<Resume> {
             })
             .unwrap_or_default(),
         added_at: time("added-date"),
-        done_at,
-        // With files left out the client never has every block, but it notes when
-        // it finished the ones it was asked for.
-        complete: all || done_at.is_some(),
+        done_at: time("done-date"),
+        have: Have::read(top.get("progress")),
     })
 }
 
@@ -120,7 +190,11 @@ fn read_client(dir: &Path) -> Result<(Vec<ClientTorrent>, u32)> {
         });
         // A record being rewritten this instant reads as nothing: the next scan gets it.
         let resume = record.and_then(|p| parse_resume(&std::fs::read(p).ok()?));
-        found.push(ClientTorrent { bytes, meta, resume });
+        found.push(ClientTorrent {
+            bytes,
+            meta,
+            resume,
+        });
     }
     Ok((found, unreadable))
 }
@@ -192,7 +266,10 @@ fn place_of(path: &Path, parents: &[PathBuf]) -> Place {
     let mut mount = std::fs::canonicalize(at).unwrap_or_else(|_| at.to_path_buf());
     if let Some(drive) = drive_folder(&mount, parents) {
         // A link into a drive.
-        return Place { mount: drive, connected: true };
+        return Place {
+            mount: drive,
+            connected: true,
+        };
     }
     while let Some(up) = mount.parent() {
         if device(up) != device(&mount) {
@@ -206,7 +283,10 @@ fn place_of(path: &Path, parents: &[PathBuf]) -> Place {
     if data.is_some() && device(&mount) == data {
         mount = PathBuf::from("/");
     }
-    Place { mount, connected: true }
+    Place {
+        mount,
+        connected: true,
+    }
 }
 
 /// A value from the property list `diskutil info -plist` prints.
@@ -219,7 +299,9 @@ fn plist<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
     if rest.starts_with("<false/>") {
         return Some("false");
     }
-    let rest = rest.strip_prefix("<string>").or_else(|| rest.strip_prefix("<integer>"))?;
+    let rest = rest
+        .strip_prefix("<string>")
+        .or_else(|| rest.strip_prefix("<integer>"))?;
     Some(&rest[..rest.find("</")?])
 }
 
@@ -233,7 +315,11 @@ fn unescape(s: &str) -> String {
 
 /// Fill in a connected drive's name, filesystem and room from what `diskutil` printed.
 fn describe(volume: &mut VolumeSeen, xml: &str) {
-    let number = |key: &str| plist(xml, key).and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0);
+    let number = |key: &str| {
+        plist(xml, key)
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+    };
     if let Some(name) = plist(xml, "VolumeName").filter(|n| !n.is_empty()) {
         volume.name = unescape(name);
     }
@@ -266,7 +352,10 @@ fn volume(place: &Place) -> VolumeSeen {
         let data = Path::new("/System/Volumes/Data");
         let startup = place.mount == Path::new("/") && data.is_dir();
         let ask = if startup { data } else { &place.mount };
-        let asked = Command::new("diskutil").args(["info", "-plist"]).arg(ask).output();
+        let asked = Command::new("diskutil")
+            .args(["info", "-plist"])
+            .arg(ask)
+            .output();
         if let Ok(out) = asked.as_ref().map(|o| String::from_utf8_lossy(&o.stdout)) {
             describe(&mut volume, &out);
         }
@@ -277,23 +366,33 @@ fn volume(place: &Place) -> VolumeSeen {
     volume
 }
 
-/// Where one torrent is and which of its wanted files are missing there.
+/// Where one torrent is, which of its files the client has not finished, and which
+/// of its wanted files are missing there.
 fn look(t: &ClientTorrent, resume: &Resume, place: &Place) -> TorrentSeen {
     let on_disk = |idx: usize| {
         let listed = resume.files.get(idx).map(String::as_str);
-        resume.folder.join(listed.unwrap_or(&t.meta.files[idx].path))
+        resume
+            .folder
+            .join(listed.unwrap_or(&t.meta.files[idx].path))
     };
     let unwanted: HashSet<u32> = resume.unwanted.iter().copied().collect();
     let missing = place.connected.then(|| {
         let wanted = (0..t.meta.files.len()).filter(|i| !unwanted.contains(&(*i as u32)));
         wanted
             .filter(|&i| {
-                let full = std::fs::metadata(on_disk(i)).is_ok_and(|m| m.is_file() && m.len() == t.meta.files[i].length);
+                let full = std::fs::metadata(on_disk(i))
+                    .is_ok_and(|m| m.is_file() && m.len() == t.meta.files[i].length);
                 !full
             })
             .map(|i| i as u32)
             .collect()
     });
+    let unfinished = unfinished(&t.meta, &resume.have);
+    let complete = match &unfinished {
+        Some(left) => left.iter().all(|idx| unwanted.contains(idx)),
+        // All the record gives is that the client finished once.
+        None => resume.done_at.is_some(),
+    };
     let top = resume.name.as_deref().unwrap_or(&t.meta.name);
     TorrentSeen {
         hash: t.meta.info_hash.clone(),
@@ -301,8 +400,9 @@ fn look(t: &ClientTorrent, resume: &Resume, place: &Place) -> TorrentSeen {
         path: resume.folder.join(top).to_string_lossy().into_owned(),
         added_at: resume.added_at,
         done_at: resume.done_at,
-        complete: resume.complete,
+        complete,
         unwanted: resume.unwanted.clone(),
+        unfinished,
         missing,
     }
 }
@@ -334,11 +434,17 @@ fn gib(bytes: u64) -> String {
 
 /// What the scan found, in a few lines.
 fn summary(torrents: &[ClientTorrent], report: &Report) -> String {
-    let sizes: std::collections::HashMap<&str, &Metainfo> =
-        torrents.iter().map(|t| (t.meta.info_hash.as_str(), &t.meta)).collect();
+    let sizes: std::collections::HashMap<&str, &Metainfo> = torrents
+        .iter()
+        .map(|t| (t.meta.info_hash.as_str(), &t.meta))
+        .collect();
     let mut out = String::new();
     for v in &report.volumes {
-        let here: Vec<&TorrentSeen> = report.torrents.iter().filter(|t| t.mount == v.mount).collect();
+        let here: Vec<&TorrentSeen> = report
+            .torrents
+            .iter()
+            .filter(|t| t.mount == v.mount)
+            .collect();
         let wanted: u64 = here
             .iter()
             .map(|t| {
@@ -350,23 +456,43 @@ fn summary(torrents: &[ClientTorrent], report: &Report) -> String {
                     .sum::<u64>()
             })
             .sum();
-        let incomplete = here.iter().filter(|t| t.missing.as_ref().is_some_and(|m| !m.is_empty())).count();
+        let incomplete = here
+            .iter()
+            .filter(|t| !t.complete || t.missing.as_ref().is_some_and(|m| !m.is_empty()))
+            .count();
         let detail = if !v.connected {
-            "not connected, so its files were not looked for".to_string()
+            let unfinished = match incomplete {
+                0 => String::new(),
+                n => format!("; the client has not finished {n}"),
+            };
+            format!("not connected, so its files were not looked for{unfinished}")
         } else {
             let room = match (v.free_bytes, v.total_bytes) {
                 (Some(free), Some(total)) => format!(", {} free of {}", gib(free), gib(total)),
                 _ => String::new(),
             };
-            let fs = v.fs.as_deref().map(|f| format!(", {f}")).unwrap_or_default();
-            let read_only = if v.writable == Some(false) { ", read-only" } else { "" };
+            let fs =
+                v.fs.as_deref()
+                    .map(|f| format!(", {f}"))
+                    .unwrap_or_default();
+            let read_only = if v.writable == Some(false) {
+                ", read-only"
+            } else {
+                ""
+            };
             let gaps = match incomplete {
                 0 => "every file found".to_string(),
                 n => format!("{n} with files missing or unfinished"),
             };
             format!("{gaps}{fs}{read_only}{room}")
         };
-        out += &format!("  {} ({}): {} torrents, {}; {detail}\n", v.name, v.mount, here.len(), gib(wanted));
+        out += &format!(
+            "  {} ({}): {} torrents, {}; {detail}\n",
+            v.name,
+            v.mount,
+            here.len(),
+            gib(wanted)
+        );
     }
     if !report.unread.is_empty() {
         out += &format!(
@@ -387,7 +513,10 @@ async fn send(request: reqwest::RequestBuilder, server: &str) -> Result<Vec<u8>>
     let body = response.bytes().await?.to_vec();
     if !status.is_success() {
         let said = serde_json::from_slice::<serde_json::Value>(&body).ok();
-        let said = said.as_ref().and_then(|v| v["error"].as_str()).unwrap_or("no reason given");
+        let said = said
+            .as_ref()
+            .and_then(|v| v["error"].as_str())
+            .unwrap_or("no reason given");
         bail!("bbt at {server} answered {status}: {said}");
     }
     Ok(body)
@@ -396,7 +525,11 @@ async fn send(request: reqwest::RequestBuilder, server: &str) -> Result<Vec<u8>>
 pub async fn run(opts: &Options) -> Result<()> {
     let (torrents, unreadable) = read_client(&opts.client_dir)?;
     let report = build_report(&torrents, &drive_parents());
-    println!("{} torrents in {}", torrents.len(), opts.client_dir.display());
+    println!(
+        "{} torrents in {}",
+        torrents.len(),
+        opts.client_dir.display()
+    );
     if unreadable > 0 {
         println!("  {unreadable} .torrent files could not be read and were skipped");
     }
@@ -410,10 +543,17 @@ pub async fn run(opts: &Options) -> Result<()> {
     let known = send(http.get(format!("{server}/api/catalog/known")), server).await?;
     let known: HashSet<String> = serde_json::from_slice::<serde_json::Value>(&known)?["hashes"]
         .as_array()
-        .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| h.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let mut saved = 0;
-    for t in torrents.iter().filter(|t| !known.contains(&t.meta.info_hash)) {
+    for t in torrents
+        .iter()
+        .filter(|t| !known.contains(&t.meta.info_hash))
+    {
         let upload = http
             .post(format!("{server}/api/catalog/torrents"))
             .header(reqwest::header::CONTENT_TYPE, "application/x-bittorrent")
@@ -448,10 +588,19 @@ mod tests {
         format!("d11:destination{}:{folder}{extra}e", folder.len()).into_bytes()
     }
 
-    fn client_torrent(name: &str, files: &[(&[&str], u64)], single: u64, resume: Option<Resume>) -> ClientTorrent {
+    fn client_torrent(
+        name: &str,
+        files: &[(&[&str], u64)],
+        single: u64,
+        resume: Option<Resume>,
+    ) -> ClientTorrent {
         let bytes = torrent(name, files, single);
         let meta = metainfo::parse(&bytes).unwrap();
-        ClientTorrent { bytes, meta, resume }
+        ClientTorrent {
+            bytes,
+            meta,
+            resume,
+        }
     }
 
     #[test]
@@ -467,26 +616,133 @@ mod tests {
         assert_eq!(r.files, ["Show/a.x", "Show/b.x", "Show/c.x"]);
         assert_eq!(r.unwanted, [1, 2]);
         assert_eq!((r.added_at, r.done_at), (None, None));
-        assert!(r.complete);
-        // Files left out: never every block, but finished once.
-        let r = parse_resume(&resume_bytes("/d", "10:added-datei50e9:done-datei70e8:progressd6:blocks2:\x0f\x00e")).unwrap();
-        assert_eq!((r.added_at, r.done_at, r.complete), (Some(50), Some(70), true));
+        assert_eq!(r.have, Have::All);
+        // Some blocks, counted one bit each.
+        let r = parse_resume(&resume_bytes(
+            "/d",
+            "10:added-datei50e9:done-datei70e8:progressd6:blocks2:\x0f\x00e",
+        ))
+        .unwrap();
+        assert_eq!((r.added_at, r.done_at), (Some(50), Some(70)));
+        assert_eq!(r.have, Have::Blocks(vec![0x0f, 0x00]));
         let r = parse_resume(&resume_bytes("/d", "8:progressd6:blocks4:nonee")).unwrap();
-        assert!(!r.complete && r.files.is_empty() && r.unwanted.is_empty());
+        assert_eq!(r.have, Have::Nothing);
+        assert!(r.files.is_empty() && r.unwanted.is_empty());
+        // An old client's way of saying everything, and a record that says nothing.
+        let r = parse_resume(&resume_bytes("/d", "8:progressd4:have3:alle")).unwrap();
+        assert_eq!(r.have, Have::All);
+        let r = parse_resume(&resume_bytes("/d", "8:progressde")).unwrap();
+        assert_eq!(r.have, Have::Unknown);
+        assert_eq!(
+            parse_resume(&resume_bytes("/d", "")).unwrap().have,
+            Have::Unknown
+        );
         assert_eq!(parse_resume(b"de"), None);
         assert_eq!(parse_resume(b"half a rec"), None);
+    }
+
+    #[test]
+    fn tells_the_files_the_client_has_not_finished() {
+        // Pieces of 16 blocks. `a` fills the first piece and half the second, `b` the
+        // other half, `d` the third piece and 100 bytes of a fourth: 49 blocks.
+        let (piece, half) = (16 * BLOCK, 8 * BLOCK);
+        let meta = metainfo::parse(&torrent(
+            "T",
+            &[
+                (&["a"], piece + half),
+                (&["b"], half),
+                (&["c"], 0),
+                (&["d"], piece + 100),
+            ],
+            0,
+        ))
+        .unwrap();
+        assert_eq!(meta.piece_length, piece);
+        let left = |bits: &[u8]| unfinished(&meta, &Have::Blocks(bits.to_vec()));
+        let full = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80];
+        assert_eq!(left(&full), Some(vec![]));
+        // The last block, a short one, is `d`'s.
+        assert_eq!(
+            left(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]),
+            Some(vec![3])
+        );
+        // The record stops after the last block the client has.
+        assert_eq!(left(&[0xff, 0xff, 0xff, 0xff]), Some(vec![3]));
+        assert_eq!(left(&[0xff, 0xff]), Some(vec![0, 1, 3]));
+        // All of `b`'s own blocks, but the piece it shares with `a` is not whole, so
+        // the client has not checked it.
+        assert_eq!(
+            left(&[0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x80]),
+            Some(vec![0, 1])
+        );
+        // A block short in the first piece leaves `b` alone.
+        assert_eq!(
+            left(&[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80]),
+            Some(vec![0])
+        );
+        // An empty file is never unfinished.
+        assert_eq!(unfinished(&meta, &Have::Nothing), Some(vec![0, 1, 3]));
+        assert_eq!(unfinished(&meta, &Have::All), Some(vec![]));
+        assert_eq!(unfinished(&meta, &Have::Unknown), None);
+        // More blocks than the torrent has: some other torrent's record.
+        assert_eq!(left(&[0xff; 8]), None);
+    }
+
+    #[test]
+    fn a_torrent_is_done_when_its_wanted_files_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let away = Place {
+            mount: dir.path().join("drives/Away"),
+            connected: false,
+        };
+        let piece = 16 * BLOCK;
+        let seen = |have: Have, unwanted: Vec<u32>, done_at: Option<i64>| {
+            let record = Resume {
+                folder: away.mount.join("dl"),
+                unwanted,
+                done_at,
+                have,
+                ..Default::default()
+            };
+            let files: [(&[&str], u64); 2] = [(&["a"], piece), (&["b"], piece)];
+            let t = client_torrent("T", &files, 0, Some(record));
+            look(&t, t.resume.as_ref().unwrap(), &away)
+        };
+        // The drive is away, and the record still says which file is unfinished.
+        let first_only = || Have::Blocks(vec![0xff, 0xff]);
+        let t = seen(first_only(), vec![], Some(70));
+        assert_eq!((t.unfinished, t.missing), (Some(vec![1]), None));
+        // It finished once, and was then asked for more.
+        assert!(!t.complete);
+        // The file it lacks is one it was told to leave.
+        let t = seen(first_only(), vec![1], None);
+        assert!(t.complete && t.unfinished == Some(vec![1]));
+        assert!(seen(Have::All, vec![], None).complete);
+        assert!(!seen(Have::Nothing, vec![], Some(70)).complete);
+        // A record that doesn't say: that it finished once is all there is to go on.
+        assert!(seen(Have::Unknown, vec![], Some(70)).complete);
+        assert!(!seen(Have::Unknown, vec![], None).complete);
     }
 
     #[test]
     fn knows_a_drive_by_its_folder_even_when_unplugged() {
         let parents = [PathBuf::from("/Volumes"), PathBuf::from("/home/me/.mounty")];
         let drive = |p: &str| drive_folder(Path::new(p), &parents);
-        assert_eq!(drive("/Volumes/My Disk/dl/sub"), Some(PathBuf::from("/Volumes/My Disk")));
-        assert_eq!(drive("/home/me/.mounty/Old/x"), Some(PathBuf::from("/home/me/.mounty/Old")));
+        assert_eq!(
+            drive("/Volumes/My Disk/dl/sub"),
+            Some(PathBuf::from("/Volumes/My Disk"))
+        );
+        assert_eq!(
+            drive("/home/me/.mounty/Old/x"),
+            Some(PathBuf::from("/home/me/.mounty/Old"))
+        );
         assert_eq!(drive("/home/me/dl"), None);
         assert_eq!(drive("/Volumes"), None);
         // No such drive here: named, and not connected.
-        let away = place_of(Path::new("/Volumes/bbt-test-no-such-drive/dl/../dl2"), &parents);
+        let away = place_of(
+            Path::new("/Volumes/bbt-test-no-such-drive/dl/../dl2"),
+            &parents,
+        );
         assert_eq!(away.mount, Path::new("/Volumes/bbt-test-no-such-drive"));
         assert!(!away.connected);
     }
@@ -503,7 +759,10 @@ mod tests {
         // A drive's folder that is only a folder is an unplugged drive.
         std::fs::create_dir_all(dir.path().join("drives/Left/dl")).unwrap();
         let left = place_of(&dir.path().join("drives/Left/dl"), &parents);
-        assert_eq!((left.mount, left.connected), (dir.path().join("drives/Left"), false));
+        assert_eq!(
+            (left.mount, left.connected),
+            (dir.path().join("drives/Left"), false)
+        );
     }
 
     #[test]
@@ -517,13 +776,18 @@ mod tests {
         let record = |unwanted: Vec<u32>| Resume {
             folder: folder.clone(),
             unwanted,
-            complete: true,
+            have: Have::All,
             added_at: Some(9),
             ..Default::default()
         };
         let show = client_torrent(
             "Show",
-            &[(&["sub", "full.mkv"], 30), (&["short.mkv"], 20), (&["gone.mkv"], 10), (&["skipped.mkv"], 10)],
+            &[
+                (&["sub", "full.mkv"], 30),
+                (&["short.mkv"], 20),
+                (&["gone.mkv"], 10),
+                (&["skipped.mkv"], 10),
+            ],
             0,
             Some(record(vec![3])),
         );
@@ -544,31 +808,57 @@ mod tests {
             7,
             Some(Resume {
                 folder: dir.path().join("drives/Away/dl"),
+                have: Have::Nothing,
                 ..record(vec![])
             }),
         );
         let unread = client_torrent("New.mkv", &[], 7, None);
         let torrents = [show, renamed, away, unread];
         let report = build_report(&torrents, &[dir.path().join("drives")]);
-        let seen = |i: usize| report.torrents.iter().find(|t| t.hash == torrents[i].meta.info_hash).unwrap();
+        let seen = |i: usize| {
+            report
+                .torrents
+                .iter()
+                .find(|t| t.hash == torrents[i].meta.info_hash)
+                .unwrap()
+        };
         assert_eq!(seen(0).missing, Some(vec![1, 2]));
         assert_eq!(seen(0).unwanted, [3]);
         assert_eq!(seen(0).path, folder.join("Show").to_string_lossy());
         assert!(seen(0).complete && seen(0).added_at == Some(9));
         assert_eq!(seen(1).missing, Some(vec![]));
         assert_eq!(seen(1).path, folder.join("renamed.bin").to_string_lossy());
-        assert_eq!(seen(2).missing, None);
-        assert_eq!(seen(2).mount, dir.path().join("drives/Away").to_string_lossy());
+        assert_eq!((&seen(2).missing, seen(2).complete), (&None, false));
+        assert_eq!(seen(2).unfinished, Some(vec![0]));
+        assert_eq!(
+            seen(2).mount,
+            dir.path().join("drives/Away").to_string_lossy()
+        );
         assert_eq!(report.unread, [torrents[3].meta.info_hash.clone()]);
         // Two drives: the one holding the folder, and the one that is away.
         assert_eq!(report.volumes.len(), 2);
         let away = report.volumes.iter().find(|v| v.name == "Away").unwrap();
         assert!(!away.connected && away.fs.is_none());
-        assert!(report.volumes.iter().any(|v| v.connected && v.mount == seen(0).mount));
+        assert!(
+            report
+                .volumes
+                .iter()
+                .any(|v| v.connected && v.mount == seen(0).mount)
+        );
         let text = summary(&torrents, &report);
-        assert!(text.contains("Away") && text.contains("not connected"), "{text}");
-        assert!(text.contains("1 with files missing or unfinished"), "{text}");
-        assert!(text.contains("1 torrents have no readable record"), "{text}");
+        assert!(
+            text.contains("Away") && text.contains("not connected"),
+            "{text}"
+        );
+        assert!(text.contains("the client has not finished 1"), "{text}");
+        assert!(
+            text.contains("1 with files missing or unfinished"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 torrents have no readable record"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -577,13 +867,25 @@ mod tests {
             \t<key>FreeSpace</key>\n\t<integer>0</integer>\n\t<key>TotalSize</key>\n\t<integer>2000</integer>\n\
             \t<key>VolumeName</key>\n\t<string>Films &amp; more</string>\n\t<key>VolumeUUID</key>\n\t<string>ABCD-12</string>\n\
             \t<key>WritableVolume</key>\n\t<false/>\n</dict>";
-        let mut v = VolumeSeen { name: "x".into(), ..Default::default() };
+        let mut v = VolumeSeen {
+            name: "x".into(),
+            ..Default::default()
+        };
         describe(&mut v, xml);
         assert_eq!(v.name, "Films & more");
-        assert_eq!((v.fs.as_deref(), v.uuid.as_deref()), (Some("APFS"), Some("ABCD-12")));
-        assert_eq!((v.total_bytes, v.free_bytes, v.writable), (Some(2000), Some(500), Some(false)));
+        assert_eq!(
+            (v.fs.as_deref(), v.uuid.as_deref()),
+            (Some("APFS"), Some("ABCD-12"))
+        );
+        assert_eq!(
+            (v.total_bytes, v.free_bytes, v.writable),
+            (Some(2000), Some(500), Some(false))
+        );
         // Nothing printed (not a Mac, or a drive the tool doesn't know): the name stays.
-        let mut v = VolumeSeen { name: "Old".into(), ..Default::default() };
+        let mut v = VolumeSeen {
+            name: "Old".into(),
+            ..Default::default()
+        };
         describe(&mut v, "");
         assert_eq!((v.name.as_str(), v.fs, v.total_bytes), ("Old", None, None));
     }
@@ -593,14 +895,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("Torrents")).unwrap();
         std::fs::create_dir_all(dir.path().join("Resume")).unwrap();
-        std::fs::write(dir.path().join("Torrents/aa.torrent"), torrent("A.mkv", &[], 5)).unwrap();
+        std::fs::write(
+            dir.path().join("Torrents/aa.torrent"),
+            torrent("A.mkv", &[], 5),
+        )
+        .unwrap();
         std::fs::write(dir.path().join("Resume/aa.resume"), resume_bytes("/d", "")).unwrap();
-        std::fs::write(dir.path().join("Torrents/bb.torrent"), torrent("B.mkv", &[], 5)).unwrap();
+        std::fs::write(
+            dir.path().join("Torrents/bb.torrent"),
+            torrent("B.mkv", &[], 5),
+        )
+        .unwrap();
         std::fs::write(dir.path().join("Torrents/cc.torrent"), b"not a torrent").unwrap();
         std::fs::write(dir.path().join("Torrents/notes.txt"), b"x").unwrap();
         let (found, unreadable) = read_client(dir.path()).unwrap();
         assert_eq!(unreadable, 1);
-        let names: Vec<(&str, bool)> = found.iter().map(|t| (t.meta.name.as_str(), t.resume.is_some())).collect();
+        let names: Vec<(&str, bool)> = found
+            .iter()
+            .map(|t| (t.meta.name.as_str(), t.resume.is_some()))
+            .collect();
         assert_eq!(names, [("A.mkv", true), ("B.mkv", false)]);
         assert!(read_client(&dir.path().join("nowhere")).is_err());
     }

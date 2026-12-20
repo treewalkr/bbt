@@ -57,6 +57,10 @@ pub struct TorrentSeen {
     /// Files the client was told not to download, by their place in the torrent.
     #[serde(default)]
     pub unwanted: Vec<u32>,
+    /// Files, wanted or not, the client has not finished. `None` when its record
+    /// doesn't say, or the scan was too old to ask.
+    #[serde(default)]
+    pub unfinished: Option<Vec<u32>>,
     /// Wanted files not found at their full size. `None` when the drive is unplugged,
     /// so nothing could be looked for.
     #[serde(default)]
@@ -90,7 +94,7 @@ pub struct Applied {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
-    /// Every wanted file was there at the last look.
+    /// Every wanted file was there, and finished, at the last look.
     Found,
     /// Some were.
     Partial,
@@ -101,7 +105,7 @@ pub enum State {
 }
 
 impl State {
-    fn of(wanted: Option<u32>, found: Option<u32>) -> Self {
+    pub(crate) fn of(wanted: Option<u32>, found: Option<u32>) -> Self {
         match (wanted, found) {
             (Some(w), Some(f)) if f >= w => State::Found,
             (_, Some(0)) => State::Missing,
@@ -165,6 +169,8 @@ pub struct DiskCopy {
     pub path: Option<String>,
     pub state: State,
     pub in_client: bool,
+    /// The client had every file it was asked for.
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -221,7 +227,7 @@ fn signatures(m: &Metainfo) -> Vec<Option<String>> {
             let start = offset;
             offset += f.length;
             let whole = f.length / m.piece_length;
-            if f.pad || whole == 0 || start % m.piece_length != 0 {
+            if f.pad || whole == 0 || !start.is_multiple_of(m.piece_length) {
                 return None;
             }
             let from = usize::try_from(start / m.piece_length * 20).ok()?;
@@ -255,7 +261,12 @@ impl Store {
     /// Add a torrent to the catalog. `torrent_id` says which torrent in bbt's lists it
     /// is, when that is known for sure (it was downloaded through bbt). Returns whether
     /// the torrent is new to the catalog.
-    pub fn keep_torrent(&mut self, m: &Metainfo, torrent_id: Option<u64>, now: i64) -> Result<bool> {
+    pub fn keep_torrent(
+        &mut self,
+        m: &Metainfo,
+        torrent_id: Option<u64>,
+        now: i64,
+    ) -> Result<bool> {
         let tx = self.conn.transaction()?;
         let new = tx.execute(
             "INSERT OR IGNORE INTO held (hash, name, size_bytes, files, piece_length, release, saved_at)
@@ -317,18 +328,30 @@ impl Store {
                     ],
                 )?;
             } else {
-                tx.execute("UPDATE volumes SET connected = 0 WHERE mount = ?1", [&v.mount])?;
+                tx.execute(
+                    "UPDATE volumes SET connected = 0 WHERE mount = ?1",
+                    [&v.mount],
+                )?;
             }
-            let id = tx.query_row("SELECT id FROM volumes WHERE mount = ?1", [&v.mount], |r| r.get(0))?;
+            let id = tx.query_row("SELECT id FROM volumes WHERE mount = ?1", [&v.mount], |r| {
+                r.get(0)
+            })?;
             volumes.insert(&v.mount, id);
         }
         // Scans a second apart must still tell this report's torrents from the rest.
-        tx.execute("UPDATE held SET scanned_at = NULL WHERE scanned_at = ?1", [now])?;
+        tx.execute(
+            "UPDATE held SET scanned_at = NULL WHERE scanned_at = ?1",
+            [now],
+        )?;
         {
-            let mut all_wanted = tx.prepare("UPDATE held_files SET wanted = 1 WHERE hash = ?1 AND wanted = 0")?;
-            let mut unwanted = tx.prepare("UPDATE held_files SET wanted = 0 WHERE hash = ?1 AND idx = ?2")?;
-            let mut all_found = tx.prepare("UPDATE held_files SET on_disk = wanted WHERE hash = ?1")?;
-            let mut missing = tx.prepare("UPDATE held_files SET on_disk = 0 WHERE hash = ?1 AND idx = ?2")?;
+            let mut all_wanted =
+                tx.prepare("UPDATE held_files SET wanted = 1 WHERE hash = ?1 AND wanted = 0")?;
+            let mut unwanted =
+                tx.prepare("UPDATE held_files SET wanted = 0 WHERE hash = ?1 AND idx = ?2")?;
+            let mut all_found =
+                tx.prepare("UPDATE held_files SET on_disk = wanted WHERE hash = ?1")?;
+            let mut missing =
+                tx.prepare("UPDATE held_files SET on_disk = 0 WHERE hash = ?1 AND idx = ?2")?;
             let mut seen = tx.prepare(
                 "UPDATE held SET in_client = 1, volume_id = ?2, path = ?3, added_at = ?4, done_at = ?5,
                     complete = ?6, scanned_at = ?7,
@@ -337,14 +360,21 @@ impl Store {
                                     WHERE hash = ?1 AND wanted AND NOT pad)
                  WHERE hash = ?1",
             )?;
-            let mut checked = tx.prepare(
-                "UPDATE held SET checked_at = ?2,
-                    found_files = (SELECT COUNT(*) FROM held_files
-                                   WHERE hash = ?1 AND wanted AND NOT pad AND on_disk),
-                    found_bytes = (SELECT COALESCE(SUM(size_bytes), 0) FROM held_files
-                                   WHERE hash = ?1 AND wanted AND NOT pad AND on_disk)
-                 WHERE hash = ?1",
-            )?;
+            let mut all_done = tx.prepare("UPDATE held_files SET done = ?2 WHERE hash = ?1")?;
+            let mut unfinished =
+                tx.prepare("UPDATE held_files SET done = 0 WHERE hash = ?1 AND idx = ?2")?;
+            let mut checked = tx.prepare("UPDATE held SET checked_at = ?2 WHERE hash = ?1")?;
+            // What the client has finished can change while a drive is away, so the
+            // counts of a torrent that was once looked for follow every scan.
+            let mut count = tx.prepare(&format!(
+                "UPDATE held SET
+                    found_files = (SELECT COUNT(*) FROM held_files f
+                                   WHERE f.hash = ?1 AND f.wanted AND NOT f.pad AND f.on_disk AND {FINISHED}),
+                    found_bytes = (SELECT COALESCE(SUM(f.size_bytes), 0) FROM held_files f
+                                   WHERE f.hash = ?1 AND f.wanted AND NOT f.pad AND f.on_disk AND {FINISHED})
+                 WHERE hash = ?1 AND checked_at IS NOT NULL",
+                FINISHED = "COALESCE(f.done, held.complete)"
+            ))?;
             for t in &report.torrents {
                 all_wanted.execute([&t.hash])?;
                 for idx in &t.unwanted {
@@ -364,6 +394,10 @@ impl Store {
                     continue;
                 }
                 applied.torrents += 1;
+                all_done.execute(params![t.hash, t.unfinished.as_ref().map(|_| true)])?;
+                for idx in t.unfinished.iter().flatten() {
+                    unfinished.execute(params![t.hash, idx])?;
+                }
                 if let Some(gone) = &t.missing {
                     all_found.execute([&t.hash])?;
                     for idx in gone {
@@ -371,10 +405,14 @@ impl Store {
                     }
                     checked.execute(params![t.hash, now])?;
                 }
+                count.execute([&t.hash])?;
             }
         }
         for hash in &report.unread {
-            tx.execute("UPDATE held SET in_client = 1, scanned_at = ?2 WHERE hash = ?1", params![hash, now])?;
+            tx.execute(
+                "UPDATE held SET in_client = 1, scanned_at = ?2 WHERE hash = ?1",
+                params![hash, now],
+            )?;
         }
         applied.gone = tx.execute(
             "UPDATE held SET in_client = 0 WHERE in_client = 1 AND scanned_at IS NOT ?1",
@@ -403,7 +441,14 @@ impl Store {
                  WHERE torrent_id IS NULL ORDER BY hash",
             )?
             .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?;
         if unlinked.is_empty() {
@@ -426,7 +471,10 @@ impl Store {
                 let id: u64 = r.get(0)?;
                 let title: String = r.get(1)?;
                 listed.insert(id, (r.get(2)?, r.get(3)?));
-                by_title.entry(title.trim().to_lowercase()).or_default().push(id);
+                by_title
+                    .entry(title.trim().to_lowercase())
+                    .or_default()
+                    .push(id);
                 if let Some(code) = r.get::<_, Option<String>>(4)? {
                     by_release.entry(code).or_default().push(id);
                 }
@@ -441,21 +489,24 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut linked = 0;
         {
-            let mut set = tx.prepare("UPDATE held SET torrent_id = ?2, linked_by = ?3 WHERE hash = ?1")?;
+            let mut set =
+                tx.prepare("UPDATE held SET torrent_id = ?2, linked_by = ?3 WHERE hash = ?1")?;
             for (hash, name, size, files, release, added_at) in unlinked {
-                let only = |ids: &mut dyn Iterator<Item = u64>, taken: &HashSet<u64>, same_files: bool| {
-                    let mut fits: Vec<u64> = ids
-                        .filter(|id| !taken.contains(id))
-                        .filter(|id| {
-                            listed.get(id).is_some_and(|&(listed_size, listed_files)| {
-                                size_matches(listed_size, size) && (!same_files || listed_files == files)
+                let only =
+                    |ids: &mut dyn Iterator<Item = u64>, taken: &HashSet<u64>, same_files: bool| {
+                        let mut fits: Vec<u64> = ids
+                            .filter(|id| !taken.contains(id))
+                            .filter(|id| {
+                                listed.get(id).is_some_and(|&(listed_size, listed_files)| {
+                                    size_matches(listed_size, size)
+                                        && (!same_files || listed_files == files)
+                                })
                             })
-                        })
-                        .collect();
-                    fits.sort_unstable();
-                    fits.dedup();
-                    (fits.len() == 1).then(|| fits[0])
-                };
+                            .collect();
+                        fits.sort_unstable();
+                        fits.dedup();
+                        (fits.len() == 1).then(|| fits[0])
+                    };
                 let title = by_title.get(&name.trim().to_lowercase());
                 let found = only(&mut title.into_iter().flatten().copied(), &taken, false)
                     .map(|id| (id, "title"))
@@ -465,8 +516,12 @@ impl Store {
                         let added = added_at?;
                         let from = downloads.partition_point(|&(at, _)| at < added - 900);
                         let to = downloads.partition_point(|&(at, _)| at <= added + 30);
-                        only(&mut downloads[from..to].iter().map(|&(_, id)| id), &taken, false)
-                            .map(|id| (id, "time"))
+                        only(
+                            &mut downloads[from..to].iter().map(|&(_, id)| id),
+                            &taken,
+                            false,
+                        )
+                        .map(|id| (id, "time"))
                     })
                     .or_else(|| {
                         let same = by_release.get(release.as_ref()?)?;
@@ -481,6 +536,11 @@ impl Store {
         }
         tx.commit()?;
         Ok(linked)
+    }
+
+    /// When the last scan reported, if one ever has.
+    pub fn scanned_at(&self) -> Result<Option<i64>> {
+        Ok(self.get("catalog_scanned_at")?.and_then(|v| v.parse().ok()))
     }
 
     /// Every drive and every held torrent, for the Disks page.
@@ -535,22 +595,26 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Catalog {
-            scanned_at: self.get("catalog_scanned_at")?.and_then(|v| v.parse().ok()),
+            scanned_at: self.scanned_at()?,
             volumes,
             held,
         })
     }
 
     /// Big files of the same size held by more than one torrent, biggest saving first.
-    /// Only files you chose, and not ones a scan found missing. A size that repeats
-    /// inside one torrent is left out: those are the equal parts of a split archive.
+    /// Only files you chose and the torrent client has finished, and not ones a scan
+    /// found missing: a file still downloading is not a copy you have. Where the
+    /// client's record doesn't say file by file, its word on the whole torrent stands.
+    /// A size that repeats inside one torrent is left out: those are the equal parts
+    /// of a split archive.
     pub fn duplicates(&self) -> Result<Duplicates> {
-        const CHOSEN: &str = "f.wanted AND NOT f.pad AND f.size_bytes >= ?1 AND COALESCE(f.on_disk, 1)";
+        const CHOSEN: &str = "f.wanted AND NOT f.pad AND f.size_bytes >= ?1
+             AND COALESCE(f.on_disk, 1) AND COALESCE(f.done, h.complete)";
         let sql = format!(
             "SELECT f.size_bytes, f.hash, h.name, f.path, h.volume_id, f.sig
              FROM held_files f JOIN held h ON h.hash = f.hash
              WHERE {CHOSEN} AND f.size_bytes IN (
-                 SELECT f.size_bytes FROM held_files f WHERE {CHOSEN}
+                 SELECT f.size_bytes FROM held_files f JOIN held h ON h.hash = f.hash WHERE {CHOSEN}
                  GROUP BY f.size_bytes HAVING COUNT(DISTINCT f.hash) > 1 AND COUNT(*) = COUNT(DISTINCT f.hash))
              ORDER BY f.size_bytes DESC, h.added_at, f.hash"
         );
@@ -597,15 +661,17 @@ impl Store {
     }
 
     /// Fill `disk` on each row: copies of that torrent in the catalog, then copies of
-    /// other uploads of its release.
+    /// other uploads of its release. Only torrents a scan has seen: a .torrent file
+    /// kept by a download is no copy until the torrent client has it.
     pub(crate) fn attach_disk(&self, rows: &mut [TorrentRow]) -> Result<()> {
         let mut by_torrent: HashMap<u64, Vec<DiskCopy>> = HashMap::new();
         let mut by_release: HashMap<String, Vec<(Option<u64>, DiskCopy)>> = HashMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT h.hash, h.name, COALESCE(h.wanted_bytes, h.size_bytes), v.name, COALESCE(v.connected, 0),
-                    h.path, h.wanted_files, h.found_files, h.in_client, h.torrent_id, h.release
+                    h.path, h.wanted_files, h.found_files, h.in_client, h.torrent_id, h.release, h.complete
              FROM held h LEFT JOIN volumes v ON v.id = h.volume_id
-             WHERE h.torrent_id IS NOT NULL OR h.release IS NOT NULL
+             WHERE (h.torrent_id IS NOT NULL OR h.release IS NOT NULL)
+               AND (h.in_client OR h.volume_id IS NOT NULL)
              ORDER BY h.added_at, h.hash",
         )?;
         let mut held = stmt.query([])?;
@@ -620,11 +686,18 @@ impl Store {
                 path: r.get(5)?,
                 state: State::of(r.get(6)?, r.get(7)?),
                 in_client: r.get(8)?,
+                complete: r.get(11)?,
             };
             let torrent_id: Option<u64> = r.get(9)?;
             if let Some(code) = r.get::<_, Option<String>>(10)? {
-                let other = DiskCopy { exact: false, ..copy.clone() };
-                by_release.entry(code).or_default().push((torrent_id, other));
+                let other = DiskCopy {
+                    exact: false,
+                    ..copy.clone()
+                };
+                by_release
+                    .entry(code)
+                    .or_default()
+                    .push((torrent_id, other));
             }
             if let Some(id) = torrent_id {
                 by_torrent.entry(id).or_default().push(copy);
@@ -704,10 +777,11 @@ mod tests {
     #[test]
     fn keeps_a_torrent_once() {
         let mut s = Store::open_in_memory().unwrap();
-        let m = metainfo::parse(&torrent("Show", &[(&["a.mkv"], 5), (&[".pad", "3"], 3)], 0)).unwrap();
+        let m =
+            metainfo::parse(&torrent("Show", &[(&["a.mkv"], 5), (&[".pad", "3"], 3)], 0)).unwrap();
         assert!(s.keep_torrent(&m, None, 10).unwrap());
         assert!(!s.keep_torrent(&m, None, 20).unwrap());
-        assert_eq!(s.held_hashes().unwrap(), [m.info_hash.clone()]);
+        assert_eq!(s.held_hashes().unwrap(), std::slice::from_ref(&m.info_hash));
         let c = s.catalog().unwrap();
         assert_eq!(c.held.len(), 1);
         assert_eq!((c.held[0].size_bytes, c.held[0].files), (8, 2));
@@ -718,11 +792,24 @@ mod tests {
     #[test]
     fn a_report_places_torrents_and_counts_what_was_found() {
         let mut s = Store::open_in_memory().unwrap();
-        let a = keep(&mut s, "A", &[(&["1.mkv"], 100), (&["2.mkv"], 50), (&[".pad", "9"], 9), (&["x.nfo"], 1)], 0);
+        let a = keep(
+            &mut s,
+            "A",
+            &[
+                (&["1.mkv"], 100),
+                (&["2.mkv"], 50),
+                (&[".pad", "9"], 9),
+                (&["x.nfo"], 1),
+            ],
+            0,
+        );
         let b = keep(&mut s, "B.mkv", &[], 70);
         let report = Report {
             unread: vec![],
-            volumes: vec![drive("/Volumes/Archive", "Archive", true), drive("/Volumes/Away", "Away", false)],
+            volumes: vec![
+                drive("/Volumes/Archive", "Archive", true),
+                drive("/Volumes/Away", "Away", false),
+            ],
             torrents: vec![
                 TorrentSeen {
                     unwanted: vec![3],
@@ -733,7 +820,11 @@ mod tests {
                     missing: None,
                     ..seen(&b, "/Volumes/Away", "/Volumes/Away/B.mkv")
                 },
-                seen("0000000000000000000000000000000000000000", "/Volumes/Archive", "/x"),
+                seen(
+                    "0000000000000000000000000000000000000000",
+                    "/Volumes/Archive",
+                    "/x",
+                ),
             ],
         };
         let applied = s.apply_report(&report, 500).unwrap();
@@ -744,15 +835,72 @@ mod tests {
         assert!(vol("Archive").connected && !vol("Away").connected);
         assert_eq!((vol("Archive").torrents, vol("Archive").bytes), (1, 150));
         assert_eq!(vol("Archive").free_bytes, Some(40 * GB));
-        assert_eq!((vol("Away").fs.as_deref(), vol("Away").seen_at), (None, None));
+        assert_eq!(
+            (vol("Away").fs.as_deref(), vol("Away").seen_at),
+            (None, None)
+        );
         let held = |hash: &str| c.held.iter().find(|h| h.hash == hash).unwrap();
         // The unwanted file and the padding file are not counted; one of two is missing.
-        assert_eq!((held(&a).files, held(&a).size_bytes, held(&a).state), (2, 150, State::Partial));
+        assert_eq!(
+            (held(&a).files, held(&a).size_bytes, held(&a).state),
+            (2, 150, State::Partial)
+        );
         assert_eq!(held(&a).path.as_deref(), Some("/Volumes/Archive/dl/A"));
         assert_eq!(held(&a).checked_at, Some(500));
         // The drive was away: nothing is known about the files.
-        assert_eq!((held(&b).state, held(&b).checked_at), (State::Unchecked, None));
+        assert_eq!(
+            (held(&b).state, held(&b).checked_at),
+            (State::Unchecked, None)
+        );
         assert!(held(&a).in_client && held(&b).in_client);
+    }
+
+    #[test]
+    fn a_file_the_client_has_not_finished_is_not_found() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = keep(&mut s, "A", &[(&["1.mkv"], 100), (&["2.mkv"], 50)], 0);
+        let state = |s: &Store| s.catalog().unwrap().held[0].state;
+        let scan = |s: &mut Store, now: i64, connected: bool, t: TorrentSeen| {
+            let report = Report {
+                unread: vec![],
+                volumes: vec![drive("/Volumes/Archive", "Archive", connected)],
+                torrents: vec![t],
+            };
+            s.apply_report(&report, now).unwrap();
+        };
+        let at = |t: TorrentSeen| TorrentSeen {
+            hash: a.clone(),
+            mount: "/Volumes/Archive".into(),
+            path: "/Volumes/Archive/A".into(),
+            ..t
+        };
+        // Both files are there at full size, but the client is still filling one.
+        let filling = TorrentSeen {
+            unfinished: Some(vec![1]),
+            missing: Some(vec![]),
+            ..Default::default()
+        };
+        scan(&mut s, 500, true, at(filling));
+        assert_eq!(state(&s), State::Partial);
+        // It finishes while the drive is away: the count follows, the last look stays.
+        let finished = TorrentSeen {
+            unfinished: Some(vec![]),
+            complete: true,
+            ..Default::default()
+        };
+        scan(&mut s, 600, false, at(finished));
+        assert_eq!(state(&s), State::Found);
+        assert_eq!(s.catalog().unwrap().held[0].checked_at, Some(500));
+        // A record that says nothing file by file: its word on the whole torrent stands.
+        let silent = |complete| TorrentSeen {
+            complete,
+            missing: Some(vec![]),
+            ..Default::default()
+        };
+        scan(&mut s, 700, true, at(silent(false)));
+        assert_eq!(state(&s), State::Missing);
+        scan(&mut s, 800, true, at(silent(true)));
+        assert_eq!(state(&s), State::Found);
     }
 
     #[test]
@@ -786,10 +934,16 @@ mod tests {
         assert!(!held(&a).in_client && held(&b).in_client);
         assert_eq!(held(&a).path.as_deref(), Some("/Volumes/Archive/A.mkv"));
         // What the last look found still stands, and so does what the drive was.
-        assert_eq!((held(&a).state, held(&b).state), (State::Found, State::Found));
+        assert_eq!(
+            (held(&a).state, held(&b).state),
+            (State::Found, State::Found)
+        );
         assert_eq!(held(&b).checked_at, Some(500));
         assert!(!c.volumes[0].connected);
-        assert_eq!((c.volumes[0].fs.as_deref(), c.volumes[0].seen_at), (Some("ExFAT"), Some(500)));
+        assert_eq!(
+            (c.volumes[0].fs.as_deref(), c.volumes[0].seen_at),
+            (Some("ExFAT"), Some(500))
+        );
         // Seen again: it is back.
         s.apply_report(&both, 900).unwrap();
         assert!(s.catalog().unwrap().held.iter().all(|h| h.in_client));
@@ -811,9 +965,15 @@ mod tests {
             100,
         )
         .unwrap();
-        s.set_marks(&[4, 5], Some(crate::queries::Mark::Downloaded), 5000).unwrap();
+        s.set_marks(&[4, 5], Some(crate::queries::Mark::Downloaded), 5000)
+            .unwrap();
         let by_title = keep(&mut s, "same name", &[], 5 * GB + 1000);
-        let by_release = keep(&mut s, "abc-123", &[(&["a.mkv"], 3 * GB - 5000), (&["b.nfo"], 10)], 0);
+        let by_release = keep(
+            &mut s,
+            "abc-123",
+            &[(&["a.mkv"], 3 * GB - 5000), (&["b.nfo"], 10)],
+            0,
+        );
         let by_time = keep(&mut s, "what the uploader called it", &[], 2 * GB);
         let wrong_size = keep(&mut s, "Same Name", &[], 6 * GB);
         let two_fit = keep(&mut s, "Twin", &[], 4 * GB);
@@ -840,31 +1000,58 @@ mod tests {
         // Downloading through bbt says for sure which torrent it is, and wins.
         let m = metainfo::parse(&torrent("Twin", &[], 4 * GB)).unwrap();
         assert!(!s.keep_torrent(&m, Some(7), 7000).unwrap());
-        assert_eq!(s.catalog().unwrap().held.iter().find(|h| h.hash == two_fit).unwrap().torrent_id, Some(7));
+        assert_eq!(
+            s.catalog()
+                .unwrap()
+                .held
+                .iter()
+                .find(|h| h.hash == two_fit)
+                .unwrap()
+                .torrent_id,
+            Some(7)
+        );
     }
 
     #[test]
     fn rows_say_where_their_copies_are() {
         let mut s = Store::open_in_memory().unwrap();
         s.upsert_torrents(
-            &[listed(1, "[1080p] ABC-123", 3 * GB, 1), listed(2, "[4K] ABC-123", 9 * GB, 1), listed(3, "Other", GB, 1)],
+            &[
+                listed(1, "[1080p] ABC-123", 3 * GB, 1),
+                listed(2, "[4K] ABC-123", 9 * GB, 1),
+                listed(3, "Other", GB, 1),
+            ],
             100,
         )
         .unwrap();
         let hash = keep(&mut s, "ABC-123.mkv", &[], 3 * GB);
+        let all = crate::queries::Filter {
+            view: crate::queries::View::All,
+            limit: 50,
+            ..Default::default()
+        };
+        // The .torrent file alone, kept by a download, is no copy on any disk.
+        let rows = s.list_torrents(&all).unwrap();
+        assert!(rows.iter().all(|r| r.disk.is_empty()));
         let report = Report {
             unread: vec![],
             volumes: vec![drive("/Volumes/Archive", "Archive", true)],
-            torrents: vec![seen(&hash, "/Volumes/Archive", "/Volumes/Archive/ABC-123.mkv")],
+            torrents: vec![seen(
+                &hash,
+                "/Volumes/Archive",
+                "/Volumes/Archive/ABC-123.mkv",
+            )],
         };
         s.apply_report(&report, 500).unwrap();
-        let all = crate::queries::Filter { view: crate::queries::View::All, limit: 50, ..Default::default() };
         let rows = s.list_torrents(&all).unwrap();
         let disk = |id: u64| &rows.iter().find(|r| r.id == id).unwrap().disk;
         assert_eq!(disk(1).len(), 1);
         let copy = &disk(1)[0];
-        assert!(copy.exact && copy.connected && copy.in_client);
-        assert_eq!((copy.drive.as_deref(), copy.state), (Some("Archive"), State::Found));
+        assert!(copy.exact && copy.connected && copy.in_client && copy.complete);
+        assert_eq!(
+            (copy.drive.as_deref(), copy.state),
+            (Some("Archive"), State::Found)
+        );
         assert_eq!(copy.path.as_deref(), Some("/Volumes/Archive/ABC-123.mkv"));
         // The other upload of the release has it too, as another upload's copy.
         assert_eq!(disk(2).len(), 1);
@@ -880,38 +1067,107 @@ mod tests {
         let a = keep(&mut s, "one.mkv", &[], big);
         let b = keep(&mut s, "renamed.mkv", &[], big);
         // Same size again, but not at the start of a piece: size is all that is known.
-        let c = keep(&mut s, "Pack", &[(&["intro.txt"], 7), (&["two.mkv"], big + 5)], 0);
+        let c = keep(
+            &mut s,
+            "Pack",
+            &[(&["intro.txt"], 7), (&["two.mkv"], big + 5)],
+            0,
+        );
         let d = keep(&mut s, "three.mkv", &[], big + 5);
         // Same size, both at the start of a piece, other content: the hashes disagree.
-        let other = metainfo::parse(&metainfo::testing::torrent_of("four.mkv", &[], big + 77, 1)).unwrap();
+        let other =
+            metainfo::parse(&metainfo::testing::torrent_of("four.mkv", &[], big + 77, 1)).unwrap();
         s.keep_torrent(&other, None, 10).unwrap();
         let e = keep(&mut s, "five.mkv", &[], big + 77);
         // Equal parts of a split archive, and a small file: neither counts.
-        keep(&mut s, "Split", &[(&["x.r00"], big + 9), (&["x.r01"], big + 9)], 0);
+        keep(
+            &mut s,
+            "Split",
+            &[(&["x.r00"], big + 9), (&["x.r01"], big + 9)],
+            0,
+        );
         keep(&mut s, "Split2", &[(&["y.r00"], big + 9)], 0);
         keep(&mut s, "small1", &[], 500);
         keep(&mut s, "small2", &[], 500);
+        // A .torrent file alone is no copy: nothing counts until a scan has seen it.
+        assert_eq!(s.duplicates().unwrap().group_count, 0);
+        let everything = Report {
+            unread: vec![],
+            volumes: vec![drive("/Volumes/Archive", "Archive", false)],
+            torrents: (s.held_hashes().unwrap().iter())
+                .map(|hash| TorrentSeen {
+                    unfinished: Some(vec![]),
+                    missing: None,
+                    ..seen(hash, "/Volumes/Archive", "/Volumes/Archive/x")
+                })
+                .collect(),
+        };
+        s.apply_report(&everything, 400).unwrap();
         let dups = s.duplicates().unwrap();
-        assert_eq!((dups.group_count, dups.extra_bytes, dups.proved_bytes), (3, 3 * big + 82, big));
-        let hashes = |g: &DupGroup| g.files.iter().map(|f| f.hash.clone()).collect::<HashSet<_>>();
+        assert_eq!(
+            (dups.group_count, dups.extra_bytes, dups.proved_bytes),
+            (3, 3 * big + 82, big)
+        );
+        let hashes = |g: &DupGroup| {
+            g.files
+                .iter()
+                .map(|f| f.hash.clone())
+                .collect::<HashSet<_>>()
+        };
         let proved = dups.groups.iter().find(|g| g.proved).unwrap();
         assert_eq!(hashes(proved), HashSet::from([a.clone(), b.clone()]));
-        let sized = dups.groups.iter().find(|g| g.size_bytes == big + 5).unwrap();
+        let sized = dups
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == big + 5)
+            .unwrap();
         assert!(!sized.proved);
         assert_eq!(hashes(sized), HashSet::from([c.clone(), d.clone()]));
-        let differ = dups.groups.iter().find(|g| g.size_bytes == big + 77).unwrap();
+        let differ = dups
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == big + 77)
+            .unwrap();
         assert!(!differ.proved && hashes(differ).contains(&e));
-        assert_eq!(sized.files.iter().find(|f| f.hash == c).unwrap().path, "Pack/two.mkv");
+        assert_eq!(
+            sized.files.iter().find(|f| f.hash == c).unwrap().path,
+            "Pack/two.mkv"
+        );
         // A file you chose not to download, or that a scan found gone, is not a copy.
         let report = Report {
             unread: vec![],
             volumes: vec![drive("/Volumes/Archive", "Archive", true)],
             torrents: vec![
-                TorrentSeen { unwanted: vec![1], ..seen(&c, "/Volumes/Archive", "/Volumes/Archive/Pack") },
-                TorrentSeen { missing: Some(vec![0]), ..seen(&b, "/Volumes/Archive", "/Volumes/Archive/renamed.mkv") },
+                TorrentSeen {
+                    unwanted: vec![1],
+                    ..seen(&c, "/Volumes/Archive", "/Volumes/Archive/Pack")
+                },
+                TorrentSeen {
+                    missing: Some(vec![0]),
+                    ..seen(&b, "/Volumes/Archive", "/Volumes/Archive/renamed.mkv")
+                },
             ],
         };
         s.apply_report(&report, 500).unwrap();
+        assert_eq!(s.duplicates().unwrap().group_count, 1);
+        // Nor is a file the client has not finished, even on a drive that is away.
+        let unfinished = |left: Option<Vec<u32>>, complete: bool| Report {
+            unread: vec![],
+            volumes: vec![drive("/Volumes/Archive", "Archive", false)],
+            torrents: vec![TorrentSeen {
+                unfinished: left,
+                complete,
+                missing: None,
+                ..seen(&e, "/Volumes/Archive", "/Volumes/Archive/five.mkv")
+            }],
+        };
+        s.apply_report(&unfinished(Some(vec![0]), false), 600)
+            .unwrap();
+        assert_eq!(s.duplicates().unwrap().group_count, 0);
+        // The record doesn't say file by file: the whole torrent's state decides.
+        s.apply_report(&unfinished(None, false), 700).unwrap();
+        assert_eq!(s.duplicates().unwrap().group_count, 0);
+        s.apply_report(&unfinished(None, true), 800).unwrap();
         assert_eq!(s.duplicates().unwrap().group_count, 1);
     }
 

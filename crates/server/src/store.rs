@@ -207,6 +207,10 @@ CREATE TABLE held_files (
 CREATE INDEX held_files_size ON held_files (size_bytes);
 ";
 
+/// Whether the torrent client has finished each file, by its own record: NULL when
+/// the record doesn't say.
+const SCHEMA_V13: &str = "ALTER TABLE held_files ADD COLUMN done INTEGER;";
+
 /// Snapshots older than this are thinned to the last one of each day.
 pub const SNAPSHOT_FULL_DAYS: i64 = 45;
 
@@ -323,6 +327,12 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(SCHEMA_V12)?;
             tx.pragma_update(None, "user_version", 12)?;
+            tx.commit()?;
+        }
+        if version < 13 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_V13)?;
+            tx.pragma_update(None, "user_version", 13)?;
             tx.commit()?;
         }
         Ok(Self { conn })
