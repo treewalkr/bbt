@@ -1,6 +1,7 @@
 //! The torrent client's remote control (Transmission's RPC). bbt uses it to hand over
-//! a torrent with some of its files left out, which a watch folder can't do, and to
-//! ask whether the client has a torrent and how much room is left where it saves.
+//! a torrent with some of its files left out, which a watch folder can't do, to ask
+//! whether the client has a torrent and how much room is left where it saves, and to
+//! have it check files put in place for it (see `agent`).
 
 use reqwest::header::{CONTENT_TYPE, HOST};
 use serde::Serialize;
@@ -63,6 +64,27 @@ pub struct Has {
     /// How much of what it was asked for it has, 0 to 100.
     pub percent: u32,
     pub added_at: Option<i64>,
+}
+
+/// A torrent's files as the client keeps them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    /// The folder the torrent is saved in.
+    pub folder: String,
+    /// The client is checking the torrent's files, or about to.
+    pub checking: bool,
+    /// In the torrent's order.
+    pub files: Vec<FileState>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileState {
+    /// Its path under the folder, as the client names it. The client changes names
+    /// that some disks can't hold, so this is not always the torrent's own.
+    pub name: String,
+    pub size_bytes: u64,
+    /// How much of it the client has checked and found good.
+    pub have_bytes: u64,
 }
 
 /// The folder new torrents are saved in, and the room left there.
@@ -207,11 +229,15 @@ impl Transmission {
     }
 
     /// Hand over a .torrent file, with the files at `unwanted` (their places in the
-    /// torrent) left out. Whether it starts at once is the client's own setting.
-    pub async fn add(&self, torrent: &[u8], unwanted: &[u32]) -> Result<Added> {
+    /// torrent) left out. `paused` holds it back; otherwise whether it starts at once
+    /// is the client's own setting.
+    pub async fn add(&self, torrent: &[u8], unwanted: &[u32], paused: bool) -> Result<Added> {
         let mut arguments = json!({ "metainfo": base64(torrent) });
         if !unwanted.is_empty() {
             arguments["files-unwanted"] = json!(unwanted);
+        }
+        if paused {
+            arguments["paused"] = json!(true);
         }
         let answer = self.call("torrent-add", arguments).await?;
         let (torrent, duplicate) = match (&answer["torrent-added"], &answer["torrent-duplicate"]) {
@@ -246,6 +272,64 @@ impl Transmission {
         }))
     }
 
+    /// Where the client keeps each file of the torrent with this info-hash, and how
+    /// much of each it has.
+    pub async fn layout(&self, hash: &str) -> Result<Option<Layout>> {
+        let arguments = json!({ "ids": [hash], "fields": ["downloadDir", "status", "files"] });
+        let answer = self.call("torrent-get", arguments).await?;
+        let Some(t) = answer["torrents"]
+            .as_array()
+            .ok_or(Error::Unreadable)?
+            .first()
+        else {
+            return Ok(None);
+        };
+        let file = |f: &Value| {
+            Some(FileState {
+                name: f["name"].as_str()?.to_string(),
+                size_bytes: f["length"].as_u64()?,
+                have_bytes: f["bytesCompleted"].as_u64()?,
+            })
+        };
+        let files = t["files"].as_array().ok_or(Error::Unreadable)?;
+        Ok(Some(Layout {
+            folder: t["downloadDir"]
+                .as_str()
+                .ok_or(Error::Unreadable)?
+                .to_string(),
+            checking: matches!(t["status"].as_u64(), Some(1 | 2)),
+            files: files
+                .iter()
+                .map(file)
+                .collect::<Option<_>>()
+                .ok_or(Error::Unreadable)?,
+        }))
+    }
+
+    /// Have the client check the torrent's files on disk against its checksums.
+    pub async fn verify(&self, hash: &str) -> Result<()> {
+        self.call("torrent-verify", json!({ "ids": [hash] }))
+            .await
+            .map(drop)
+    }
+
+    /// Start a torrent that was held back. One being checked starts when that is done.
+    pub async fn start(&self, hash: &str) -> Result<()> {
+        self.call("torrent-start", json!({ "ids": [hash] }))
+            .await
+            .map(drop)
+    }
+
+    /// Whether the client starts a torrent as soon as it is added: its own setting.
+    pub async fn starts_added(&self) -> Result<bool> {
+        let session = self
+            .call("session-get", json!({ "fields": ["start-added-torrents"] }))
+            .await?;
+        session["start-added-torrents"]
+            .as_bool()
+            .ok_or(Error::Unreadable)
+    }
+
     /// Where new torrents are saved, and the room left there.
     pub async fn room(&self) -> Result<Room> {
         let session = self
@@ -278,6 +362,12 @@ pub(crate) mod testing {
         pub has: Mutex<Vec<String>>,
         /// Turn every call away, as a client asking for a password would.
         pub locked: std::sync::atomic::AtomicBool,
+        /// A torrent was handed over: it has that one from then on.
+        pub added: std::sync::atomic::AtomicBool,
+        /// The files of every torrent it has, as `torrent-get` gives them.
+        pub files: Mutex<Vec<Value>>,
+        /// Its own setting: start a torrent as soon as it is added.
+        pub starts: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -295,6 +385,7 @@ pub(crate) mod testing {
         if fake.locked.load(std::sync::atomic::Ordering::Relaxed) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
+        use std::sync::atomic::Ordering::Relaxed;
         let call: Value = serde_json::from_str(&body).unwrap();
         fake.calls.lock().unwrap().push(call.clone());
         let has = fake.has.lock().unwrap().clone();
@@ -302,6 +393,7 @@ pub(crate) mod testing {
             "torrent-add" => {
                 // The stand-in reads no torrents: having any, it has this one too.
                 let key = if has.is_empty() {
+                    fake.added.store(true, Relaxed);
                     "torrent-added"
                 } else {
                     "torrent-duplicate"
@@ -310,12 +402,15 @@ pub(crate) mod testing {
             }
             "torrent-get" => {
                 let asked = call["arguments"]["ids"][0].as_str().unwrap_or_default();
-                let found = has.iter().any(|h| h == asked);
+                let found = has.iter().any(|h| h == asked) || fake.added.load(Relaxed);
                 let torrent = json!({ "name": "Kept", "downloadDir": "/dl", "status": 6,
-                    "percentDone": 0.5, "addedDate": 77 });
+                    "percentDone": 0.5, "addedDate": 77,
+                    "files": fake.files.lock().unwrap().clone() });
                 json!({ "torrents": if found { vec![torrent] } else { vec![] } })
             }
-            "session-get" => json!({ "download-dir": "/dl" }),
+            "torrent-verify" | "torrent-start" => json!({}),
+            "session-get" => json!({ "download-dir": "/dl",
+                "start-added-torrents": fake.starts.load(Relaxed) }),
             "free-space" => json!({ "path": "/dl", "size-bytes": 5000 }),
             _ => {
                 return axum::Json(json!({ "result": "method name not recognized" }))
@@ -381,7 +476,7 @@ mod tests {
     #[tokio::test]
     async fn hands_over_a_torrent_with_files_left_out() {
         let (fake, client) = testing::start().await;
-        let added = client.add(b"foo", &[1, 4]).await.unwrap();
+        let added = client.add(b"foo", &[1, 4], false).await.unwrap();
         assert_eq!((added.name.as_str(), added.duplicate), ("Added", false));
         // The first try was turned away with the session's id; the second carried it.
         let calls = fake.calls.lock().unwrap().clone();
@@ -389,10 +484,56 @@ mod tests {
         assert_eq!(calls[0]["arguments"]["metainfo"], "Zm9v");
         assert_eq!(calls[0]["arguments"]["files-unwanted"], json!([1, 4]));
         // Every file wanted: the list is left out, and the session's id is kept.
-        client.add(b"foo", &[]).await.unwrap();
+        client.add(b"foo", &[], false).await.unwrap();
         let calls = fake.calls.lock().unwrap().clone();
         assert!(calls[1]["arguments"].get("files-unwanted").is_none());
         assert!(calls[1]["arguments"].get("paused").is_none());
+        // Held back, for files to be put in place first.
+        client.add(b"foo", &[], true).await.unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls[2]["arguments"]["paused"], true);
+    }
+
+    #[tokio::test]
+    async fn asks_where_the_files_go_and_has_them_checked() {
+        let (fake, client) = testing::start().await;
+        assert_eq!(client.layout("aa").await.unwrap(), None);
+        fake.has.lock().unwrap().push("aa".into());
+        *fake.files.lock().unwrap() = vec![
+            json!({ "name": "Pack/a.mkv", "length": 90, "bytesCompleted": 80 }),
+            json!({ "name": "Pack/b.nfo", "length": 5, "bytesCompleted": 0 }),
+        ];
+        let layout = client.layout("aa").await.unwrap().unwrap();
+        assert_eq!((layout.folder.as_str(), layout.checking), ("/dl", false));
+        let names: Vec<_> = layout.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Pack/a.mkv", "Pack/b.nfo"]);
+        assert_eq!(
+            (layout.files[0].size_bytes, layout.files[0].have_bytes),
+            (90, 80)
+        );
+        assert!(!client.starts_added().await.unwrap());
+        fake.starts
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(client.starts_added().await.unwrap());
+        client.verify("aa").await.unwrap();
+        client.start("aa").await.unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        let last: Vec<_> = calls[calls.len() - 2..]
+            .iter()
+            .map(|c| {
+                (
+                    c["method"].as_str().unwrap(),
+                    c["arguments"]["ids"][0].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            last,
+            [
+                ("torrent-verify", Some("aa")),
+                ("torrent-start", Some("aa"))
+            ]
+        );
     }
 
     #[tokio::test]

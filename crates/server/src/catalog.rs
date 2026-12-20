@@ -179,6 +179,9 @@ pub struct DupFile {
     pub torrent: String,
     pub path: String,
     pub volume_id: Option<i64>,
+    /// A second name for another file of the group, put there by "Use my copy": the
+    /// two take one file's room.
+    pub shared: bool,
 }
 
 /// Files of one size held more than once.
@@ -538,6 +541,17 @@ impl Store {
         Ok(linked)
     }
 
+    /// Note that file `idx` of torrent `hash` was put in place as a second name for a
+    /// file you had, and that the torrent client found it good.
+    pub fn note_shared(&self, hash: &str, idx: u32, of: (&str, u32), now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO shared_files (hash, idx, of_hash, of_idx, made_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![hash, idx, of.0, of.1, now],
+        )?;
+        Ok(())
+    }
+
     /// When the last scan reported, if one ever has.
     pub fn scanned_at(&self) -> Result<Option<i64>> {
         Ok(self.get("catalog_scanned_at")?.and_then(|v| v.parse().ok()))
@@ -606,24 +620,30 @@ impl Store {
     /// found missing: a file still downloading is not a copy you have. Where the
     /// client's record doesn't say file by file, its word on the whole torrent stands.
     /// A size that repeats inside one torrent is left out: those are the equal parts
-    /// of a split archive.
+    /// of a split archive. A file that shares its room with another of its group
+    /// (see `agent`) frees nothing, and a group with nothing to free is left out.
     pub fn duplicates(&self) -> Result<Duplicates> {
         const CHOSEN: &str = "f.wanted AND NOT f.pad AND f.size_bytes >= ?1
              AND COALESCE(f.on_disk, 1) AND COALESCE(f.done, h.complete)";
         let sql = format!(
-            "SELECT f.size_bytes, f.hash, h.name, f.path, h.volume_id, f.sig
+            "SELECT f.size_bytes, f.hash, h.name, f.path, h.volume_id, f.sig, f.hash || ':' || f.idx,
+                    (SELECT s.of_hash || ':' || s.of_idx FROM shared_files s
+                     WHERE s.hash = f.hash AND s.idx = f.idx)
              FROM held_files f JOIN held h ON h.hash = f.hash
              WHERE {CHOSEN} AND f.size_bytes IN (
                  SELECT f.size_bytes FROM held_files f JOIN held h ON h.hash = f.hash WHERE {CHOSEN}
                  GROUP BY f.size_bytes HAVING COUNT(DISTINCT f.hash) > 1 AND COUNT(*) = COUNT(DISTINCT f.hash))
              ORDER BY f.size_bytes DESC, h.added_at, f.hash"
         );
-        let mut groups: Vec<(DupGroup, Vec<Option<String>>)> = Vec::new();
+        // With each group: its files' fingerprints, and each file's own key beside
+        // the key of the file it was made a second name of.
+        type Keys = Vec<(String, Option<String>)>;
+        let mut groups: Vec<(DupGroup, Vec<Option<String>>, Keys)> = Vec::new();
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query([BIG_FILE])?;
         while let Some(r) = rows.next()? {
             let size: u64 = r.get(0)?;
-            if groups.last().is_none_or(|(g, _)| g.size_bytes != size) {
+            if groups.last().is_none_or(|(g, ..)| g.size_bytes != size) {
                 groups.push((
                     DupGroup {
                         size_bytes: size,
@@ -631,25 +651,34 @@ impl Store {
                         files: Vec::new(),
                     },
                     Vec::new(),
+                    Vec::new(),
                 ));
             }
-            let (group, sigs) = groups.last_mut().expect("pushed above");
+            let (group, sigs, keys) = groups.last_mut().expect("pushed above");
             group.files.push(DupFile {
                 hash: r.get(1)?,
                 torrent: r.get(2)?,
                 path: r.get(3)?,
                 volume_id: r.get(4)?,
+                shared: false,
             });
             sigs.push(r.get(5)?);
+            keys.push((r.get(6)?, r.get(7)?));
         }
         let mut groups: Vec<DupGroup> = groups
             .into_iter()
-            .map(|(mut g, sigs)| {
+            .map(|(mut g, sigs, keys)| {
                 g.proved = sigs[0].is_some() && sigs.iter().all(|s| *s == sigs[0]);
+                let here: HashSet<&str> = keys.iter().map(|(own, _)| own.as_str()).collect();
+                for (file, (_, of)) in g.files.iter_mut().zip(&keys) {
+                    file.shared = of.as_deref().is_some_and(|of| here.contains(of));
+                }
                 g
             })
             .collect();
-        let extra = |g: &DupGroup| g.size_bytes * (g.files.len() as u64 - 1);
+        let own = |g: &DupGroup| g.files.iter().filter(|f| !f.shared).count() as u64;
+        groups.retain(|g| own(g) > 1);
+        let extra = |g: &DupGroup| g.size_bytes * (own(g) - 1);
         groups.sort_by_key(|g| std::cmp::Reverse(extra(g)));
         Ok(Duplicates {
             min_size: BIG_FILE,
@@ -1057,6 +1086,45 @@ mod tests {
         assert_eq!(disk(2).len(), 1);
         assert!(!disk(2)[0].exact);
         assert!(disk(3).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_shares_its_room_is_not_held_twice() {
+        let mut s = Store::open_in_memory().unwrap();
+        let big = 40 << 20;
+        let a = keep(&mut s, "one.mkv", &[], big);
+        let b = keep(&mut s, "renamed.mkv", &[], big);
+        let c = keep(&mut s, "third.mkv", &[], big);
+        let everything = Report {
+            unread: vec![],
+            volumes: vec![drive("/", "Macintosh HD", true)],
+            torrents: (s.held_hashes().unwrap().iter())
+                .map(|hash| TorrentSeen {
+                    unfinished: Some(vec![]),
+                    missing: Some(vec![]),
+                    ..seen(hash, "/", "/dl/x")
+                })
+                .collect(),
+        };
+        s.apply_report(&everything, 400).unwrap();
+        let dups = s.duplicates().unwrap();
+        assert_eq!((dups.group_count, dups.extra_bytes), (1, 2 * big));
+        // `b` was put in place as a second name for `a`: one copy less to free.
+        s.note_shared(&b, 0, (&a, 0), 500).unwrap();
+        let dups = s.duplicates().unwrap();
+        assert_eq!((dups.group_count, dups.extra_bytes), (1, big));
+        let shared: Vec<bool> = (dups.groups[0].files.iter()).map(|f| f.shared).collect();
+        let at = dups.groups[0].files.iter().position(|f| f.hash == b);
+        assert_eq!(shared.iter().filter(|s| **s).count(), 1);
+        assert!(shared[at.unwrap()]);
+        // And `c` for `b`: all three take one file's room, and nothing is held twice.
+        s.note_shared(&c, 0, (&b, 0), 500).unwrap();
+        let dups = s.duplicates().unwrap();
+        assert_eq!((dups.group_count, dups.extra_bytes), (0, 0));
+        // A second name for a file that is not among them shares nothing with them.
+        s.note_shared(&c, 0, ("ff", 0), 600).unwrap();
+        let dups = s.duplicates().unwrap();
+        assert_eq!((dups.group_count, dups.extra_bytes), (1, big));
     }
 
     #[test]

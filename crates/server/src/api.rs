@@ -1,5 +1,6 @@
 //! JSON API for the local inbox UI. Binds to localhost only (see `serve`).
 
+use crate::agent;
 use crate::catalog::{Applied, Report};
 use crate::config::{self, Config};
 use crate::hosts;
@@ -24,6 +25,7 @@ use axum::{Json, Router};
 use bbt_domain::{Details, parse_details_page, parse_list_page};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -46,6 +48,8 @@ pub struct AppState {
     /// The torrent client's remote control. `None`: downloads are saved as files for
     /// its watch folder, and no file can be left out.
     transmission: Option<Transmission>,
+    /// Work waiting for `bbt-server agent`, which can reach the disks.
+    agent: agent::Board,
 }
 
 impl AppState {
@@ -98,6 +102,7 @@ impl AppState {
             images,
             torrents_dir,
             transmission,
+            agent: agent::Board::default(),
             db_path: db_path.into(),
             store: Mutex::new(Store::open(db_path)?),
             sync_lock: Mutex::new(()),
@@ -144,6 +149,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/activity", get(activity))
         .route("/api/perf", get(perf_summary).post(perf_report))
         .route("/api/now", get(now_summary))
+        .route("/api/agent/next", post(agent_next))
+        .route("/api/agent/done", post(agent_done))
         .route("/api/catalog", get(catalog))
         .route("/api/catalog/known", get(catalog_known))
         .route(
@@ -1134,24 +1141,19 @@ async fn check(
             }
         },
     };
-    let (found, scanned_at) = {
-        let store = s.store.lock().await;
-        (store.check(&meta.info_hash, id)?, store.scanned_at()?)
-    };
-    let found = found.ok_or_else(|| anyhow::anyhow!("the .torrent file was not kept"))?;
-    let mut v = serde_json::to_value(found).map_err(|e| anyhow::anyhow!(e))?;
-    // What "you have" rests on: nothing is a copy before the first scan.
-    v["scanned_at"] = json!(scanned_at);
-    // No tracker request was made: the file was kept from an earlier check.
-    v["kept"] = json!(kept);
-    v["transmission"] = match &s.transmission {
+    // Where the client would save it: a copy on that drive can be used as it is.
+    let mut into = None;
+    let client = match &s.transmission {
         None => json!({ "on": false }),
         Some(client) => {
             let asked = tokio::time::timeout(CLIENT_WAIT, async {
                 tokio::try_join!(client.find(&meta.info_hash), client.room())
             });
             match asked.await {
-                Ok(Ok((has, room))) => json!({ "on": true, "has": has, "room": room }),
+                Ok(Ok((has, room))) => {
+                    into = Some(room.folder.clone());
+                    json!({ "on": true, "has": has, "room": room })
+                }
                 Ok(Err(e)) => json!({ "on": true, "error": e.to_string() }),
                 Err(_) => {
                     json!({ "on": true, "error": transmission::Error::Unreachable.to_string() })
@@ -1159,6 +1161,20 @@ async fn check(
             }
         }
     };
+    let (found, scanned_at) = {
+        let store = s.store.lock().await;
+        let found = store.check(&meta.info_hash, id, into.as_deref())?;
+        (found, store.scanned_at()?)
+    };
+    let found = found.ok_or_else(|| anyhow::anyhow!("the .torrent file was not kept"))?;
+    let mut v = serde_json::to_value(found).map_err(|e| anyhow::anyhow!(e))?;
+    // What "you have" rests on: nothing is a copy before the first scan.
+    v["scanned_at"] = json!(scanned_at);
+    // No tracker request was made: the file was kept from an earlier check.
+    v["kept"] = json!(kept);
+    v["transmission"] = client;
+    // Without the helper a copy can't be put in place for the client.
+    v["agent"] = json!({ "on": s.agent.on() });
     Ok(Json(v))
 }
 
@@ -1169,10 +1185,14 @@ struct SendBody {
     /// Files to leave out, by their place in the torrent.
     #[serde(default)]
     skip: Vec<u32>,
+    /// Files to seed from the copy you have, instead of downloading them.
+    #[serde(default)]
+    reuse: Vec<u32>,
 }
 
-/// Hand a checked torrent to the torrent client, leaving out the files at `skip`.
-/// Padding goes the way of the file before it.
+/// Hand a checked torrent to the torrent client, leaving out the files at `skip` and
+/// putting your own copy in place for those at `reuse`. Padding goes the way of the
+/// file before it.
 async fn send(
     State(s): State<Arc<AppState>>,
     Path(id): Path<u64>,
@@ -1191,10 +1211,16 @@ async fn send(
             "bbt has no checked .torrent file for this: check it again".into(),
         ));
     };
-    let skip: std::collections::HashSet<u32> = body.skip.iter().copied().collect();
+    let skip: HashSet<u32> = body.skip.iter().copied().collect();
+    let reuse: BTreeSet<u32> = body.reuse.iter().copied().collect();
     let asked = |idx: &u32| meta.files.get(*idx as usize).is_some_and(|f| !f.pad);
-    if !skip.iter().all(asked) {
+    if !skip.iter().chain(&reuse).all(asked) {
         return Err(ApiError::bad_request("no such file in this torrent"));
+    }
+    if reuse.iter().any(|idx| skip.contains(idx)) {
+        return Err(ApiError::bad_request(
+            "a file can't be both left out and taken from your copy",
+        ));
     }
     let (mut unwanted, mut wanted, mut left) = (Vec::new(), 0u32, false);
     for (idx, file) in meta.files.iter().enumerate() {
@@ -1211,13 +1237,235 @@ async fn send(
             "every file is left out, so there is nothing to send",
         ));
     }
-    let added = client.add(&bytes, &unwanted).await?;
-    Ok(Json(json!({
+    if reuse.is_empty() {
+        let added = client.add(&bytes, &unwanted, false).await?;
+        return Ok(Json(json!({
+            "name": added.name,
+            "duplicate": added.duplicate,
+            "files": wanted,
+            "skipped": skip.len(),
+        })));
+    }
+    let mut sent = send_with_copies(&s, client, id, &bytes, &meta, &unwanted, &reuse).await?;
+    sent["files"] = json!(wanted);
+    sent["skipped"] = json!(skip.len());
+    Ok(Json(sent))
+}
+
+/// How long `send` waits for the helper to put the files in place. Each is a new name
+/// for space already on disk, so even the biggest takes no time.
+const AGENT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often bbt asks the client whether it has finished checking the files, and
+/// for how long at most.
+const SETTLE_EVERY: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(20)
+} else {
+    std::time::Duration::from_secs(3)
+};
+const SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// Hand a torrent to the client held back, have the helper put your copy in place
+/// for the files at `reuse`, and have the client check them. Then, apart from this
+/// request, wait for the check (see `settle`).
+///
+/// Once the client has the torrent nothing here fails the request: what went wrong
+/// with a file is said beside it, and the torrent is left held back.
+async fn send_with_copies(
+    s: &Arc<AppState>,
+    client: &Transmission,
+    id: u64,
+    bytes: &[u8],
+    meta: &Metainfo,
+    unwanted: &[u32],
+    reuse: &BTreeSet<u32>,
+) -> Result<Value, ApiError> {
+    if !s.agent.on() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            agent::Missed::Away.to_string(),
+        ));
+    }
+    // Which copy each file is taken from is looked up again here, never taken from
+    // the browser.
+    let room = client.room().await?;
+    let check = {
+        s.store
+            .lock()
+            .await
+            .check(&meta.info_hash, id, Some(&room.folder))?
+    };
+    let check = check.ok_or_else(|| anyhow::anyhow!("the .torrent file was not kept"))?;
+    let mut sources: HashMap<u32, agent::Source> = HashMap::new();
+    for idx in reuse {
+        let copy = (check.files.iter())
+            .find(|f| f.idx == *idx)
+            .and_then(|f| f.copy.as_ref())
+            .filter(|c| c.usable);
+        let Some(copy) = copy else {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!(
+                    "bbt can no longer use your copy of {}. Check again.",
+                    meta.files[*idx as usize].path
+                ),
+            ));
+        };
+        let (hash, idx_there) = (copy.hash.clone(), copy.idx);
+        sources.insert(
+            *idx,
+            agent::Source {
+                hash,
+                idx: idx_there,
+            },
+        );
+    }
+    let added = client.add(bytes, unwanted, true).await?;
+    if added.duplicate {
+        return Ok(json!({ "name": added.name, "duplicate": true }));
+    }
+    let hash = &meta.info_hash;
+    // The client's own names for the files: it changes ones some disks can't hold.
+    let layout = match client.layout(hash).await {
+        Ok(Some(l)) if l.files.len() == meta.files.len() => Ok(l),
+        Ok(_) => Err(transmission::Error::Unreadable.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let placed = match layout {
+        Err(why) => Err(why),
+        Ok(layout) => {
+            let (mut work, mut after_copy) = (Vec::new(), false);
+            for (idx, file) in meta.files.iter().enumerate() {
+                let idx = idx as u32;
+                if !file.pad {
+                    after_copy = reuse.contains(&idx);
+                }
+                // Padding after a file is zeros, and shares that file's last piece:
+                // made up here, the piece checks out with nothing downloaded.
+                if after_copy {
+                    work.push(agent::Place {
+                        idx,
+                        dest: layout.files[idx as usize].name.clone(),
+                        size_bytes: file.length,
+                        from: sources.get(&idx).cloned(),
+                    });
+                }
+            }
+            let ran = s.agent.run(layout.folder, work, AGENT_WAIT).await;
+            ran.map_err(|e| e.to_string())
+        }
+    };
+    let (mut used, mut failed) = (Vec::new(), Vec::new());
+    for idx in reuse {
+        let error = match &placed {
+            Err(why) => Some(why.clone()),
+            Ok(files) => match files.iter().find(|f| f.idx == *idx) {
+                Some(file) => file.error.clone(),
+                None => Some(agent::Missed::Silent.to_string()),
+            },
+        };
+        match error {
+            None => used.push((*idx, sources.remove(idx).expect("looked up above"))),
+            Some(error) => failed.push(json!({
+                "idx": idx, "path": meta.files[*idx as usize].path, "error": error,
+            })),
+        }
+    }
+    let mut starts = false;
+    if !used.is_empty() {
+        if let Err(e) = client.verify(hash).await {
+            eprintln!("use my copy {id}: the client wouldn't check the files: {e}");
+        }
+        // Held back for the files to be put in place; if the client's own setting
+        // is to start what it is given, it starts once they have checked out.
+        starts = failed.is_empty() && client.starts_added().await.unwrap_or(false);
+        let after = (s.clone(), hash.clone(), meta.piece_length);
+        let placed = used.clone();
+        tokio::spawn(async move { settle(after.0, after.1, after.2, placed, starts).await });
+    }
+    Ok(json!({
         "name": added.name,
-        "duplicate": added.duplicate,
-        "files": wanted,
-        "skipped": skip.len(),
-    })))
+        "duplicate": false,
+        "reused": used.len(),
+        "failed": failed,
+        "starts": starts,
+    }))
+}
+
+/// Wait for the client to finish checking the files put in place for torrent `hash`,
+/// note the ones it found good (they share their room with your copy: see
+/// `catalog`), and, if `start`, start the torrent when all of them are.
+///
+/// A copy that only matched by size can turn out to be another file. Then the
+/// torrent stays held back, so nothing is downloaded that was not asked for.
+async fn settle(
+    s: Arc<AppState>,
+    hash: String,
+    piece_length: u64,
+    placed: Vec<(u32, agent::Source)>,
+    start: bool,
+) {
+    let Some(client) = &s.transmission else {
+        return;
+    };
+    let until = std::time::Instant::now() + SETTLE_MAX;
+    let layout = loop {
+        tokio::time::sleep(SETTLE_EVERY).await;
+        match client.layout(&hash).await {
+            Ok(Some(layout)) if !layout.checking => break layout,
+            // Taken out of the client meanwhile.
+            Ok(None) => return,
+            _ if std::time::Instant::now() > until => return,
+            _ => {}
+        }
+    };
+    // A piece at either end can run into the file beside, which may not be there.
+    let good = |idx: u32| {
+        let file = layout.files.get(idx as usize);
+        file.is_some_and(|f| {
+            f.have_bytes > 0 && f.size_bytes.saturating_sub(f.have_bytes) <= 2 * piece_length
+        })
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut matched = 0;
+    {
+        let store = s.store.lock().await;
+        for (idx, from) in placed.iter().filter(|(idx, _)| good(*idx)) {
+            matched += 1;
+            if let Err(e) = store.note_shared(&hash, *idx, (&from.hash, from.idx), now) {
+                eprintln!("use my copy {hash}: couldn't note the shared file: {e:#}");
+            }
+        }
+    }
+    if matched < placed.len() {
+        println!(
+            "use my copy {hash}: {} of {} files turned out to differ from your copy; \
+             the torrent is held back in the client",
+            placed.len() - matched,
+            placed.len()
+        );
+    } else if start && let Err(e) = client.start(&hash).await {
+        eprintln!("use my copy {hash}: the client wouldn't start it: {e}");
+    }
+}
+
+/// Nothing is asked of the helper; the body only has to be JSON (see `CheckBody`).
+#[derive(Deserialize)]
+struct AgentAsk {}
+
+/// `bbt-server agent` asks for work, and is kept waiting until there is some.
+async fn agent_next(
+    State(s): State<Arc<AppState>>,
+    Json(AgentAsk {}): Json<AgentAsk>,
+) -> Json<Value> {
+    Json(json!({ "job": s.agent.next(agent::HOLD).await }))
+}
+
+/// `bbt-server agent` says how a job went.
+async fn agent_done(
+    State(s): State<Arc<AppState>>,
+    Json(outcome): Json<agent::Outcome>,
+) -> Json<Value> {
+    Json(json!({ "heard": s.agent.done(outcome) }))
 }
 
 /// The .torrent file kept by the check, for the browser to save: the way round a
@@ -2409,7 +2657,10 @@ mod tests {
             v["transmission"],
             json!({ "on": true, "has": null, "room": { "folder": "/dl", "free_bytes": 5000 } })
         );
-        assert_eq!(fake.methods(), ["torrent-get", "session-get", "free-space"]);
+        // The torrent and the room are asked for side by side, in either order.
+        let mut asked = fake.methods();
+        asked.sort();
+        assert_eq!(asked, ["free-space", "session-get", "torrent-get"]);
 
         let send = |skip: Value, hash: &str| {
             let body = json!({ "hash": hash, "skip": skip });
@@ -2473,6 +2724,319 @@ mod tests {
         );
         let (st, _) = call(&app, "GET", "/api/torrents/2/file", None).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    /// Stands in for `bbt-server agent`: takes each job over the API, keeps it, and
+    /// says every file went the way `error` says.
+    fn helper(app: &Router, error: Option<&str>) -> Arc<std::sync::Mutex<Vec<Value>>> {
+        let jobs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (app, seen, error) = (app.clone(), jobs.clone(), error.map(str::to_string));
+        tokio::spawn(async move {
+            loop {
+                let (st, v) = call(&app, "POST", "/api/agent/next", Some(json!({}))).await;
+                assert_eq!(st, StatusCode::OK);
+                let job = v["job"].clone();
+                if job.is_null() {
+                    continue;
+                }
+                let files: Vec<Value> = (job["files"].as_array().unwrap().iter())
+                    .map(|f| json!({ "idx": f["idx"], "error": error }))
+                    .collect();
+                let done = json!({ "id": job["id"], "files": files });
+                seen.lock().unwrap().push(job);
+                let (_, v) = call(&app, "POST", "/api/agent/done", Some(done)).await;
+                assert_eq!(v["heard"], true);
+            }
+        });
+        jobs
+    }
+
+    /// Wait for something that happens apart from the request.
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        for _ in 0..300 {
+            if done().await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    #[tokio::test]
+    async fn puts_your_copy_in_place_for_the_client() {
+        use crate::catalog::{TorrentSeen, VolumeSeen};
+        use std::sync::atomic::Ordering::Relaxed;
+        let (fake, client) = transmission::testing::start().await;
+        let files: [(&[&str], u64); 4] = [
+            (&["a.mkv"], BIG),
+            (&[".pad", "1"], 28),
+            (&["b.mkv"], BIG + 5),
+            (&["c.nfo"], 5),
+        ];
+        let (app, state, _dir, _, hash) = checked_app(&files, Some(client)).await;
+        // You have `a.mkv` under another name, on the disk the client saves to.
+        let old = metainfo::testing::torrent("old.mkv", &[], BIG);
+        let old_meta = metainfo::parse(&old).unwrap();
+        keep_torrent_file(&state, &old_meta, &old, None)
+            .await
+            .unwrap();
+        let report = Report {
+            unread: vec![],
+            volumes: vec![VolumeSeen {
+                mount: "/".into(),
+                name: "Macintosh HD".into(),
+                connected: true,
+                fs: Some("APFS".into()),
+                ..Default::default()
+            }],
+            torrents: vec![TorrentSeen {
+                hash: old_meta.info_hash.clone(),
+                mount: "/".into(),
+                path: "/dl/old.mkv".into(),
+                complete: true,
+                unfinished: Some(vec![]),
+                missing: Some(vec![]),
+                ..Default::default()
+            }],
+        };
+        state.store.lock().await.apply_report(&report, 400).unwrap();
+        *fake.files.lock().unwrap() = vec![
+            json!({ "name": "New/a.mkv", "length": BIG, "bytesCompleted": BIG }),
+            json!({ "name": "New/.pad/1", "length": 28, "bytesCompleted": 28 }),
+            json!({ "name": "New/b.mkv", "length": BIG + 5, "bytesCompleted": 0 }),
+            json!({ "name": "New/c.nfo", "length": 5, "bytesCompleted": 0 }),
+        ];
+        let send = |body: Value| {
+            let app = app.clone();
+            async move { call(&app, "POST", "/api/torrents/1/send", Some(body)).await }
+        };
+        let added = || {
+            let methods = fake.methods();
+            methods.iter().filter(|m| *m == "torrent-add").count()
+        };
+
+        // The copy can be used, but nothing is there to put it in place.
+        let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert_eq!(v["files"][0]["copy"]["usable"], true, "{v}");
+        assert_eq!(v["files"][0]["copy"]["idx"], 0);
+        assert_eq!(v["agent"], json!({ "on": false }));
+        let (st, v) = send(json!({ "hash": hash, "reuse": [0] })).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("bbt-server agent"));
+        assert_eq!(added(), 0);
+
+        let jobs = helper(&app, None);
+        until("the helper asks for work", async || state.agent.on()).await;
+        let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert_eq!(v["agent"], json!({ "on": true }));
+        // What can't be asked for: a file with no copy, padding, both ways at once.
+        for (body, status) in [
+            (json!({ "reuse": [2] }), StatusCode::CONFLICT),
+            (json!({ "reuse": [1] }), StatusCode::BAD_REQUEST),
+            (
+                json!({ "reuse": [0], "skip": [0] }),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut body = body;
+            body["hash"] = json!(hash);
+            assert_eq!(send(body.clone()).await.0, status, "{body}");
+        }
+        assert_eq!(added(), 0);
+
+        let (st, v) = send(json!({ "hash": hash, "skip": [2], "reuse": [0] })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            v,
+            json!({ "name": "Added", "duplicate": false, "files": 2, "skipped": 1,
+                "reused": 1, "failed": [], "starts": false })
+        );
+        // Handed over held back, with the file left out; then where its files go
+        // was asked, and the copy checked.
+        let calls = fake.calls.lock().unwrap().clone();
+        let add = calls.iter().find(|c| c["method"] == "torrent-add").unwrap();
+        assert_eq!(add["arguments"]["paused"], true);
+        assert_eq!(add["arguments"]["files-unwanted"], json!([2]));
+        let after: Vec<String> = fake
+            .methods()
+            .into_iter()
+            .skip_while(|m| m != "torrent-add")
+            .collect();
+        assert_eq!(
+            after[..4],
+            [
+                "torrent-add",
+                "torrent-get",
+                "torrent-verify",
+                "session-get"
+            ]
+        );
+        // The helper was asked for the file, from the copy bbt knows, and for the
+        // padding that shares its last piece.
+        assert_eq!(
+            jobs.lock().unwrap()[0],
+            json!({ "id": 1, "folder": "/dl", "files": [
+                { "idx": 0, "dest": "New/a.mkv", "size_bytes": BIG,
+                  "from": { "hash": old_meta.info_hash, "idx": 0 } },
+                { "idx": 1, "dest": "New/.pad/1", "size_bytes": 28, "from": null },
+            ] })
+        );
+        // The client found it good: the two files are noted as sharing their room.
+        let shared = async || {
+            let store = state.store.lock().await;
+            let of = store.conn.query_row(
+                "SELECT of_hash FROM shared_files WHERE hash = ?1 AND idx = 0",
+                [&hash],
+                |r| r.get::<_, String>(0),
+            );
+            of.ok()
+        };
+        until("the shared file is noted", async || {
+            shared().await.is_some()
+        })
+        .await;
+        assert_eq!(shared().await, Some(old_meta.info_hash.clone()));
+        // The client's own setting is to hold a new torrent back, and so it stays.
+        assert!(!fake.methods().contains(&"torrent-start".to_string()));
+
+        // A client that starts what it is given: started once the copy checked out.
+        fake.starts.store(true, Relaxed);
+        let (_, v) = send(json!({ "hash": hash, "reuse": [0] })).await;
+        assert_eq!((&v["reused"], &v["starts"]), (&json!(1), &json!(true)));
+        until("the torrent is started", async || {
+            fake.methods().contains(&"torrent-start".to_string())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_could_not_be_used_leaves_the_torrent_held_back() {
+        use crate::catalog::{TorrentSeen, VolumeSeen};
+        let (fake, client) = transmission::testing::start().await;
+        fake.starts
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let files: [(&[&str], u64); 2] = [(&["a.mkv"], BIG), (&["b.mkv"], BIG + 5)];
+        let (app, state, _dir, _, hash) = checked_app(&files, Some(client)).await;
+        let mut held = Vec::new();
+        for file in [
+            metainfo::testing::torrent("old.mkv", &[], BIG),
+            metainfo::testing::torrent_of("other.mkv", &[], BIG + 5, 1),
+        ] {
+            let meta = metainfo::parse(&file).unwrap();
+            keep_torrent_file(&state, &meta, &file, None).await.unwrap();
+            held.push(meta.info_hash);
+        }
+        let report = Report {
+            unread: vec![],
+            volumes: vec![VolumeSeen {
+                mount: "/".into(),
+                name: "Macintosh HD".into(),
+                connected: true,
+                fs: Some("APFS".into()),
+                ..Default::default()
+            }],
+            torrents: (held.iter())
+                .map(|hash| TorrentSeen {
+                    hash: hash.clone(),
+                    mount: "/".into(),
+                    path: "/dl/x".into(),
+                    complete: true,
+                    unfinished: Some(vec![]),
+                    missing: Some(vec![]),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        state.store.lock().await.apply_report(&report, 400).unwrap();
+        // The client checks them: `a.mkv` is your file, `b.mkv` only had its size.
+        *fake.files.lock().unwrap() = vec![
+            json!({ "name": "New/a.mkv", "length": BIG, "bytesCompleted": BIG - 262_144 }),
+            json!({ "name": "New/b.mkv", "length": BIG + 5, "bytesCompleted": 0 }),
+        ];
+        let jobs = helper(&app, None);
+        until("the helper asks for work", async || state.agent.on()).await;
+        let body = json!({ "hash": hash, "reuse": [0, 1] });
+        let (_, v) = call(&app, "POST", "/api/torrents/1/send", Some(body.clone())).await;
+        assert_eq!(
+            (&v["reused"], &v["starts"]),
+            (&json!(2), &json!(true)),
+            "{v}"
+        );
+        assert_eq!(
+            jobs.lock().unwrap()[0]["files"].as_array().unwrap().len(),
+            2
+        );
+        let noted = async || {
+            let store = state.store.lock().await;
+            let mut rows = store
+                .conn
+                .prepare("SELECT idx FROM shared_files WHERE hash = ?1 ORDER BY idx")
+                .unwrap();
+            let found = rows.query_map([&hash], |r| r.get::<_, u32>(0)).unwrap();
+            found.collect::<rusqlite::Result<Vec<u32>>>().unwrap()
+        };
+        until("the check is over", async || !noted().await.is_empty()).await;
+        // Only the one that matched shares its room, and nothing was started: the
+        // other would be downloaded, which nobody asked for.
+        assert_eq!(noted().await, [0]);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(!fake.methods().contains(&"torrent-start".to_string()));
+    }
+
+    #[tokio::test]
+    async fn says_which_copy_the_helper_could_not_place() {
+        use crate::catalog::{TorrentSeen, VolumeSeen};
+        let (fake, client) = transmission::testing::start().await;
+        fake.starts
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let files: [(&[&str], u64); 1] = [(&["a.mkv"], BIG)];
+        let (app, state, _dir, _, hash) = checked_app(&files, Some(client)).await;
+        let old = metainfo::testing::torrent("old.mkv", &[], BIG);
+        let old_meta = metainfo::parse(&old).unwrap();
+        keep_torrent_file(&state, &old_meta, &old, None)
+            .await
+            .unwrap();
+        let report = Report {
+            unread: vec![],
+            volumes: vec![VolumeSeen {
+                mount: "/".into(),
+                name: "Macintosh HD".into(),
+                connected: true,
+                fs: Some("APFS".into()),
+                ..Default::default()
+            }],
+            torrents: vec![TorrentSeen {
+                hash: old_meta.info_hash.clone(),
+                mount: "/".into(),
+                path: "/dl/old.mkv".into(),
+                complete: true,
+                unfinished: Some(vec![]),
+                missing: Some(vec![]),
+                ..Default::default()
+            }],
+        };
+        state.store.lock().await.apply_report(&report, 400).unwrap();
+        *fake.files.lock().unwrap() =
+            vec![json!({ "name": "New/a.mkv", "length": BIG, "bytesCompleted": 0 })];
+        helper(&app, Some("there is already a file at /dl/New/a.mkv"));
+        until("the helper asks for work", async || state.agent.on()).await;
+        let body = json!({ "hash": hash, "reuse": [0] });
+        let (st, v) = call(&app, "POST", "/api/torrents/1/send", Some(body)).await;
+        // The client has the torrent, so this is no failure to send: it says what
+        // became of the file, and the torrent stays held back.
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            v,
+            json!({ "name": "Added", "duplicate": false, "files": 1, "skipped": 0,
+                "reused": 0, "starts": false, "failed": [{ "idx": 0, "path": "New/a.mkv",
+                    "error": "there is already a file at /dl/New/a.mkv" }] })
+        );
+        let methods = fake.methods();
+        assert!(
+            !methods
+                .iter()
+                .any(|m| m == "torrent-verify" || m == "torrent-start")
+        );
     }
 
     #[tokio::test]

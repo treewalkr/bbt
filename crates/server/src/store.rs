@@ -210,6 +210,18 @@ CREATE INDEX held_files_size ON held_files (size_bytes);
 /// Whether the torrent client has finished each file, by its own record: NULL when
 /// the record doesn't say.
 const SCHEMA_V13: &str = "ALTER TABLE held_files ADD COLUMN done INTEGER;";
+/// Files put in place as a second name for a file you had ("Use my copy"), once the
+/// torrent client checked them and found them good: the two take one file's room.
+const SCHEMA_V14: &str = "
+CREATE TABLE shared_files (
+    hash    TEXT    NOT NULL,
+    idx     INTEGER NOT NULL,
+    of_hash TEXT    NOT NULL,
+    of_idx  INTEGER NOT NULL,
+    made_at INTEGER NOT NULL,
+    PRIMARY KEY (hash, idx)
+) WITHOUT ROWID;
+";
 
 /// Snapshots older than this are thinned to the last one of each day.
 pub const SNAPSHOT_FULL_DAYS: i64 = 45;
@@ -333,6 +345,12 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(SCHEMA_V13)?;
             tx.pragma_update(None, "user_version", 13)?;
+            tx.commit()?;
+        }
+        if version < 14 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_V14)?;
+            tx.pragma_update(None, "user_version", 14)?;
             tx.commit()?;
         }
         Ok(Self { conn })

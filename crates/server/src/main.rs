@@ -5,7 +5,7 @@ use bbt_server::store::Store;
 use bbt_server::sync::{HARD_MAX_PAGES, Outcome};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n  bbt-server evaluate [--days N]   (compare ranking models against your marks)\n  bbt-server scan [--dry-run] [--server URL] [--client-dir DIR]\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.\n    scan reads Transmission's records and the disks on this machine and tells bbt\n    (default http://localhost:24781) where each torrent is. --dry-run only prints.";
+const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n  bbt-server evaluate [--days N]   (compare ranking models against your marks)\n  bbt-server scan [--dry-run] [--server URL] [--client-dir DIR]\n  bbt-server agent [--server URL] [--client-dir DIR]\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.\n    scan reads Transmission's records and the disks on this machine and tells bbt\n    (default http://localhost:24781) where each torrent is. --dry-run only prints.\n    agent scans, then stays: when you choose \"Use my copy\" for a download, it puts the\n    file you already have in place for Transmission, without a second copy on disk.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -16,6 +16,7 @@ async fn main() -> Result<()> {
         Some("serve") => serve_cmd(&args[1..]).await,
         Some("evaluate") => evaluate_cmd(&args[1..]),
         Some("scan") => scan_cmd(&args[1..]).await,
+        Some("agent") => agent_cmd(&args[1..]).await,
         _ => bail!(USAGE),
     }
 }
@@ -57,6 +58,28 @@ async fn scan_cmd(args: &[String]) -> Result<()> {
             .context("can't find Transmission's folder: name it with --client-dir")?;
     }
     bbt_server::scan::run(&opts).await
+}
+
+/// Stay beside the torrent client and do the disk work bbt asks for (see `agent`).
+/// Like `scan`, it needs no tracker settings and never opens the database.
+async fn agent_cmd(args: &[String]) -> Result<()> {
+    let mut opts = bbt_server::agent::Options {
+        server: bbt_server::scan::DEFAULT_SERVER.into(),
+        client_dir: Default::default(),
+    };
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--server" => opts.server = rest.next().context(USAGE)?.clone(),
+            "--client-dir" => opts.client_dir = rest.next().context(USAGE)?.into(),
+            _ => bail!(USAGE),
+        }
+    }
+    if opts.client_dir.as_os_str().is_empty() {
+        opts.client_dir = bbt_server::scan::default_client_dir()
+            .context("can't find Transmission's folder: name it with --client-dir")?;
+    }
+    bbt_server::agent::run(&opts).await
 }
 
 async fn sync_cmd(args: &[String]) -> Result<()> {

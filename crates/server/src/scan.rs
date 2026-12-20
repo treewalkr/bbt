@@ -152,7 +152,7 @@ fn parse_resume(data: &[u8]) -> Option<Resume> {
 }
 
 /// A torrent in the client's folder.
-struct ClientTorrent {
+pub(crate) struct ClientTorrent {
     bytes: Vec<u8>,
     meta: Metainfo,
     /// `None` when the client's record of it is missing or can't be read.
@@ -161,7 +161,7 @@ struct ClientTorrent {
 
 /// Every torrent in the client's folder, by file name, and how many .torrent files
 /// could not be read.
-fn read_client(dir: &Path) -> Result<(Vec<ClientTorrent>, u32)> {
+pub(crate) fn read_client(dir: &Path) -> Result<(Vec<ClientTorrent>, u32)> {
     let sub = |upper: &str, lower: &str| {
         let d = dir.join(upper);
         if d.is_dir() { d } else { dir.join(lower) }
@@ -197,6 +197,38 @@ fn read_client(dir: &Path) -> Result<(Vec<ClientTorrent>, u32)> {
         });
     }
     Ok((found, unreadable))
+}
+
+/// Where the client keeps file `idx` of a torrent.
+fn kept_at(t: &ClientTorrent, resume: &Resume, idx: usize) -> PathBuf {
+    let listed = resume.files.get(idx).map(String::as_str);
+    resume
+        .folder
+        .join(listed.unwrap_or(&t.meta.files[idx].path))
+}
+
+/// Where the client keeps file `idx` of the torrent with this info-hash, and the
+/// file's length, if the client's record says it has every piece of it. The error
+/// says why not, in words that follow "bbt couldn't use your copy:".
+pub(crate) fn finished_file(
+    torrents: &[ClientTorrent],
+    hash: &str,
+    idx: u32,
+) -> Result<(PathBuf, u64)> {
+    let Some(t) = torrents.iter().find(|t| t.meta.info_hash == hash) else {
+        bail!("Transmission no longer has the torrent it belongs to");
+    };
+    let Some(resume) = &t.resume else {
+        bail!("Transmission's record of the torrent it belongs to can't be read");
+    };
+    let Some(file) = t.meta.files.get(idx as usize) else {
+        bail!("the torrent it belongs to has no such file");
+    };
+    match unfinished(&t.meta, &resume.have) {
+        Some(left) if !left.contains(&idx) => {}
+        _ => bail!("Transmission has not finished it"),
+    }
+    Ok((kept_at(t, resume, idx as usize), file.length))
 }
 
 /// The drive a path is on.
@@ -369,18 +401,12 @@ fn volume(place: &Place) -> VolumeSeen {
 /// Where one torrent is, which of its files the client has not finished, and which
 /// of its wanted files are missing there.
 fn look(t: &ClientTorrent, resume: &Resume, place: &Place) -> TorrentSeen {
-    let on_disk = |idx: usize| {
-        let listed = resume.files.get(idx).map(String::as_str);
-        resume
-            .folder
-            .join(listed.unwrap_or(&t.meta.files[idx].path))
-    };
     let unwanted: HashSet<u32> = resume.unwanted.iter().copied().collect();
     let missing = place.connected.then(|| {
         let wanted = (0..t.meta.files.len()).filter(|i| !unwanted.contains(&(*i as u32)));
         wanted
             .filter(|&i| {
-                let full = std::fs::metadata(on_disk(i))
+                let full = std::fs::metadata(kept_at(t, resume, i))
                     .is_ok_and(|m| m.is_file() && m.len() == t.meta.files[i].length);
                 !full
             })
@@ -504,7 +530,7 @@ fn summary(torrents: &[ClientTorrent], report: &Report) -> String {
 }
 
 /// Ask the server; an error status becomes an error that says what the server said.
-async fn send(request: reqwest::RequestBuilder, server: &str) -> Result<Vec<u8>> {
+pub(crate) async fn send(request: reqwest::RequestBuilder, server: &str) -> Result<Vec<u8>> {
     let response = request
         .send()
         .await

@@ -17,8 +17,9 @@ pub struct FileCopy {
     /// The two torrents' own piece hashes agree, so it is the same file, byte for byte
     /// (bar a tail shorter than one piece). False: only the size is known to match.
     pub proved: bool,
-    /// The torrent the copy belongs to.
+    /// The torrent the copy belongs to, and the file's place in it.
     pub hash: String,
+    pub idx: u32,
     pub torrent: String,
     /// Where the copy is: a full path once a scan has placed its torrent.
     pub path: String,
@@ -27,6 +28,10 @@ pub struct FileCopy {
     /// False when the torrent client no longer has the copy's torrent: the copy was
     /// there when it did, and nothing has looked since.
     pub in_client: bool,
+    /// The new torrent can be seeded from this copy without a second one on disk
+    /// (see `agent`): the client has it, the last scan found it, and it is on the
+    /// drive the client downloads to, which can share a file's room between two.
+    pub usable: bool,
     /// How many more copies there are.
     pub more: u32,
 }
@@ -98,15 +103,44 @@ impl Store {
             .optional()?)
     }
 
+    /// The connected drive `folder` is on, if two files there can share their room:
+    /// the drive has to be APFS.
+    fn sharing_volume(&self, folder: &str) -> Result<Option<i64>> {
+        let drives: Vec<(i64, String, String)> = self
+            .conn
+            .prepare("SELECT id, mount, COALESCE(fs, '') FROM volumes WHERE connected")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let holds = |mount: &str| {
+            let rest = folder.strip_prefix(mount.trim_end_matches('/'));
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let on = drives
+            .into_iter()
+            .filter(|(_, mount, _)| holds(mount))
+            .max_by_key(|(_, mount, _)| mount.len());
+        // A folder under `/Volumes` whose drive no scan has seen is not on this
+        // computer's own disk.
+        let known = |mount: &str| mount != "/" || !folder.starts_with("/Volumes/");
+        Ok(on
+            .filter(|(_, mount, fs)| known(mount) && fs.contains("APFS"))
+            .map(|(id, ..)| id))
+    }
+
     /// Compare a kept torrent with everything else in the catalog. `torrent_id` is
-    /// the torrent in bbt's lists it was downloaded as. `None` when the torrent is
+    /// the torrent in bbt's lists it was downloaded as, and `into` the folder the
+    /// torrent client would save it in, if that is known. `None` when the torrent is
     /// not in the catalog.
     ///
     /// A copy is a big file of the same size that you chose, that the torrent client
     /// has finished and that no scan found missing. A size that repeats inside either
     /// torrent proves nothing (the equal parts of a split archive), unless the piece
     /// hashes agree as well.
-    pub fn check(&self, hash: &str, torrent_id: u64) -> Result<Option<Check>> {
+    pub fn check(&self, hash: &str, torrent_id: u64, into: Option<&str>) -> Result<Option<Check>> {
+        let sharing = match into {
+            Some(folder) => self.sharing_volume(folder)?,
+            None => None,
+        };
         let own = self
             .conn
             .query_row(
@@ -141,7 +175,8 @@ impl Store {
         let mut copies = self.conn.prepare(
             "SELECT f.hash, h.name, f.path, f.sig, h.path, v.name, COALESCE(v.connected, 0), h.in_client,
                     (SELECT COUNT(*) FROM held_files g
-                     WHERE g.hash = f.hash AND g.size_bytes = f.size_bytes AND NOT g.pad)
+                     WHERE g.hash = f.hash AND g.size_bytes = f.size_bytes AND NOT g.pad),
+                    f.idx, h.volume_id, COALESCE(f.on_disk, 0)
              FROM held_files f JOIN held h ON h.hash = f.hash
                   LEFT JOIN volumes v ON v.id = h.volume_id
              WHERE f.size_bytes = ?1 AND f.hash <> ?2 AND f.wanted AND NOT f.pad
@@ -163,20 +198,31 @@ impl Store {
                     }
                     let top: Option<String> = r.get(4)?;
                     let inside: String = r.get(2)?;
+                    let (connected, in_client): (bool, bool) = (r.get(6)?, r.get(7)?);
+                    let (volume, seen): (Option<i64>, bool) = (r.get(10)?, r.get(11)?);
                     found.push(FileCopy {
                         proved,
                         hash: r.get(0)?,
+                        idx: r.get(9)?,
                         torrent: r.get(1)?,
                         path: on_disk(top.as_deref(), &inside),
                         drive: r.get(5)?,
-                        connected: r.get(6)?,
-                        in_client: r.get(7)?,
+                        connected,
+                        in_client,
+                        usable: in_client
+                            && connected
+                            && seen
+                            && sharing.is_some()
+                            && volume == sharing,
                         more: 0,
                     });
                 }
             }
-            // The best to show: proved before only the same size, in the order asked for.
-            let best = found.iter().position(|c| c.proved).unwrap_or(0);
+            // The best to show: proved before only the same size, then one that can be
+            // used as it is, then in the order asked for.
+            let rank = |c: &FileCopy| (c.proved, c.usable);
+            let top = found.iter().map(rank).max();
+            let best = found.iter().position(|c| Some(rank(c)) == top).unwrap_or(0);
             let more = found.len().saturating_sub(1) as u32;
             let copy = (!found.is_empty()).then(|| FileCopy {
                 more,
@@ -302,16 +348,16 @@ mod tests {
         // A lone file of that size proves nothing either, against parts.
         let lone = keep(&mut s, &torrent_of("lone.bin", &[], BIG, 2));
         place(&mut s, 100, true, &[&other, &lone]);
-        let check = s.check(&new, 1).unwrap().unwrap();
+        let check = s.check(&new, 1, None).unwrap().unwrap();
         assert!(check.files.iter().all(|f| f.copy.is_none()), "{check:?}");
         // The very same first part, by its piece hashes, is one all the same.
         let same = keep(&mut s, &torrent("same.r00", &[], BIG));
         place(&mut s, 200, true, &[&other, &lone, &same]);
-        let check = s.check(&new, 1).unwrap().unwrap();
+        let check = s.check(&new, 1, None).unwrap().unwrap();
         let copy = check.files[0].copy.as_ref().unwrap();
         assert!(copy.proved && copy.hash == same && copy.more == 0);
         assert!(check.files[2].copy.is_none());
-        assert_eq!(s.check("ffff", 1).unwrap(), None);
+        assert_eq!(s.check("ffff", 1, None).unwrap(), None);
     }
 
     #[test]
@@ -321,7 +367,7 @@ mod tests {
         let sized = keep(&mut s, &torrent_of("sized.mkv", &[], BIG, 1));
         let proved = keep(&mut s, &torrent("proved.mkv", &[], BIG));
         place(&mut s, 100, false, &[&sized, &proved]);
-        let check = s.check(&new, 1).unwrap().unwrap();
+        let check = s.check(&new, 1, None).unwrap().unwrap();
         let copy = check.files[0].copy.as_ref().unwrap();
         assert_eq!(
             (copy.hash.as_str(), copy.proved, copy.more),
@@ -337,6 +383,78 @@ mod tests {
         assert_eq!(check.same, None);
     }
 
+    /// A scan that saw these torrents, whole and with every file found, on this
+    /// computer's own disk.
+    fn place_here(s: &mut Store, now: i64, fs: &str, hashes: &[&str]) {
+        let seen = |hash: &&str| TorrentSeen {
+            hash: hash.to_string(),
+            mount: "/".into(),
+            path: format!("/Users/me/dl/{}", &hash[..6]),
+            complete: true,
+            unfinished: Some(vec![]),
+            missing: Some(vec![]),
+            ..Default::default()
+        };
+        let report = Report {
+            unread: vec![],
+            volumes: vec![
+                VolumeSeen {
+                    mount: "/".into(),
+                    name: "Macintosh HD".into(),
+                    connected: true,
+                    fs: Some(fs.into()),
+                    ..Default::default()
+                },
+                VolumeSeen {
+                    mount: "/Volumes/Archive".into(),
+                    name: "Archive".into(),
+                    connected: true,
+                    fs: Some("APFS".into()),
+                    ..Default::default()
+                },
+            ],
+            torrents: hashes.iter().map(seen).collect(),
+        };
+        s.apply_report(&report, now).unwrap();
+    }
+
+    #[test]
+    fn says_which_copy_can_be_used_as_it_is() {
+        let mut s = Store::open_in_memory().unwrap();
+        let files: [(&[&str], u64); 2] = [(&["n.txt"], 7), (&["new.mkv"], BIG)];
+        let new = keep(&mut s, &torrent("New", &files, 0));
+        // Two copies by size alone, on this computer's disk; the second is the one
+        // whose file is not first in its torrent.
+        let first = keep(&mut s, &torrent_of("first.mkv", &[], BIG, 1));
+        let pack: [(&[&str], u64); 2] = [(&["n.txt"], 9), (&["second.mkv"], BIG)];
+        let second = keep(&mut s, &torrent_of("Pack", &pack, 0, 2));
+        place_here(&mut s, 100, "APFS", &[&first, &second]);
+        let usable = |s: &Store, into: Option<&str>| {
+            let check = s.check(&new, 1, into).unwrap().unwrap();
+            let copy = check.files[1].copy.clone().unwrap();
+            (copy.usable, copy.hash, copy.idx)
+        };
+        // Saved to the same disk: either would do.
+        let (can, shown, _) = usable(&s, Some("/Users/me/transmission"));
+        assert!(can && [&first, &second].contains(&&shown));
+        // Not when the client's folder is unknown, on another drive, or on a drive
+        // no scan has seen.
+        assert!(!usable(&s, None).0);
+        assert!(!usable(&s, Some("/Volumes/Archive/dl")).0);
+        assert!(!usable(&s, Some("/Volumes/Archived")).0);
+        assert!(!usable(&s, Some("/Volumes/Unseen/dl")).0);
+        // One the client no longer has can't be: the other is shown instead, with
+        // its place in its own torrent.
+        place_here(&mut s, 200, "APFS", &[&second]);
+        assert_eq!(usable(&s, Some("/Users/me/dl")), (true, second.clone(), 1));
+        // A disk that can't share a file's room between two.
+        place_here(&mut s, 300, "Mac OS Extended (Journaled)", &[&second]);
+        assert!(!usable(&s, Some("/Users/me/dl")).0);
+        // A copy the last scan did not look for, its drive being away.
+        place(&mut s, 400, false, &[&second]);
+        assert!(!usable(&s, Some("/Volumes/Archive/dl")).0);
+    }
+
     #[test]
     fn names_other_uploads_of_the_release() {
         let mut s = Store::open_in_memory().unwrap();
@@ -348,7 +466,7 @@ mod tests {
         );
         let unrelated = keep(&mut s, &torrent("WXYZ-555.mkv", &[], BIG - 5));
         place(&mut s, 100, true, &[&encode, &unrelated]);
-        let check = s.check(&new, 1).unwrap().unwrap();
+        let check = s.check(&new, 1, None).unwrap().unwrap();
         assert!(check.files[0].copy.is_none());
         let others: Vec<&str> = check.release.iter().map(|c| c.hash.as_str()).collect();
         assert_eq!(others, [encode.as_str()]);
@@ -357,7 +475,7 @@ mod tests {
         // An upload that shares a file is named at the file, not here.
         let twin = keep(&mut s, &torrent("ABCD-123 twin.mkv", &[], BIG));
         place(&mut s, 200, true, &[&encode, &unrelated, &twin]);
-        let check = s.check(&new, 1).unwrap().unwrap();
+        let check = s.check(&new, 1, None).unwrap().unwrap();
         assert_eq!(check.files[0].copy.as_ref().unwrap().hash, twin);
         assert_eq!(check.release.len(), 1);
     }
