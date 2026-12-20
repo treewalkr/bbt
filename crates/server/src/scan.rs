@@ -1,0 +1,607 @@
+//! `bbt-server scan`: look at the torrent client's records and at the disks, on the
+//! machine that has them, and tell the bbt server what is where.
+//!
+//! It only reads. Transmission's own files say what it has and where it saved it;
+//! the disks say whether the files are there. The server, which may run in a
+//! container and see no disks, keeps the result in the catalog (see `catalog`).
+
+use crate::catalog::{Applied, Report, TorrentSeen, VolumeSeen};
+use crate::metainfo::{self, Metainfo, Value};
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+pub const DEFAULT_SERVER: &str = "http://localhost:24781";
+
+pub struct Options {
+    /// Where bbt answers.
+    pub server: String,
+    /// The torrent client's own folder, holding `Torrents` and `Resume`.
+    pub client_dir: PathBuf,
+    /// Look and print, and send nothing.
+    pub dry_run: bool,
+}
+
+/// Transmission's folder on this machine: the Mac app's, else the Linux daemon's.
+pub fn default_client_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    [
+        "Library/Application Support/Transmission",
+        ".config/transmission",
+        ".config/transmission-daemon",
+    ]
+    .iter()
+    .map(|dir| home.join(dir))
+    .find(|dir| dir.join("Torrents").is_dir() || dir.join("torrents").is_dir())
+}
+
+/// What the client's own record of a torrent says.
+#[derive(Debug, Default, PartialEq)]
+struct Resume {
+    /// The folder the torrent is saved in.
+    folder: PathBuf,
+    /// The torrent's top file or folder, if the client renamed it.
+    name: Option<String>,
+    /// Each file's path under `folder`, if the client lists them.
+    files: Vec<String>,
+    unwanted: Vec<u32>,
+    added_at: Option<i64>,
+    done_at: Option<i64>,
+    complete: bool,
+}
+
+fn parse_resume(data: &[u8]) -> Option<Resume> {
+    let top = metainfo::decode(data).ok()?;
+    let time = |key: &str| top.get(key).and_then(Value::uint).filter(|t| *t > 0).map(|t| t as i64);
+    let done_at = time("done-date");
+    let all = top.get("progress").and_then(|p| p.get("blocks")).and_then(Value::bytes) == Some(b"all");
+    Some(Resume {
+        folder: PathBuf::from(top.get("destination")?.text()?),
+        name: top.get("name").and_then(Value::text),
+        files: top
+            .get("files")
+            .and_then(Value::list)
+            .map(|l| l.iter().filter_map(Value::text).collect())
+            .unwrap_or_default(),
+        unwanted: top
+            .get("dnd")
+            .and_then(Value::list)
+            .map(|l| {
+                let skipped = l.iter().enumerate().filter(|(_, v)| v.uint() == Some(1));
+                skipped.map(|(i, _)| i as u32).collect()
+            })
+            .unwrap_or_default(),
+        added_at: time("added-date"),
+        done_at,
+        // With files left out the client never has every block, but it notes when
+        // it finished the ones it was asked for.
+        complete: all || done_at.is_some(),
+    })
+}
+
+/// A torrent in the client's folder.
+struct ClientTorrent {
+    bytes: Vec<u8>,
+    meta: Metainfo,
+    /// `None` when the client's record of it is missing or can't be read.
+    resume: Option<Resume>,
+}
+
+/// Every torrent in the client's folder, by file name, and how many .torrent files
+/// could not be read.
+fn read_client(dir: &Path) -> Result<(Vec<ClientTorrent>, u32)> {
+    let sub = |upper: &str, lower: &str| {
+        let d = dir.join(upper);
+        if d.is_dir() { d } else { dir.join(lower) }
+    };
+    let (torrents, resume) = (sub("Torrents", "torrents"), sub("Resume", "resume"));
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&torrents)
+        .with_context(|| format!("reading {}", torrents.display()))?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "torrent"))
+        .collect();
+    names.sort();
+    let (mut found, mut unreadable) = (Vec::new(), 0);
+    for path in names {
+        let Some(bytes) = std::fs::read(&path).ok() else {
+            unreadable += 1;
+            continue;
+        };
+        let Ok(meta) = metainfo::parse(&bytes) else {
+            unreadable += 1;
+            continue;
+        };
+        let record = path.file_stem().map(|stem| {
+            let mut name = stem.to_os_string();
+            name.push(".resume");
+            resume.join(name)
+        });
+        // A record being rewritten this instant reads as nothing: the next scan gets it.
+        let resume = record.and_then(|p| parse_resume(&std::fs::read(p).ok()?));
+        found.push(ClientTorrent { bytes, meta, resume });
+    }
+    Ok((found, unreadable))
+}
+
+/// The drive a path is on.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    mount: PathBuf,
+    connected: bool,
+}
+
+/// Folders whose subfolders are drives: a path under `/Volumes/Archive` is on the
+/// drive Archive whether or not it is plugged in. `~/.mounty` is where the Mounty app
+/// puts NTFS drives.
+fn drive_parents() -> Vec<PathBuf> {
+    let mut parents = vec![PathBuf::from("/Volumes")];
+    if let Some(home) = std::env::var_os("HOME") {
+        parents.push(PathBuf::from(home).join(".mounty"));
+    }
+    parents
+}
+
+/// `path` with `.` and `..` worked out by name, without asking the disk.
+fn tidy(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The drive folder `path` is under, if it is under one of `parents`.
+fn drive_folder(path: &Path, parents: &[PathBuf]) -> Option<PathBuf> {
+    parents.iter().find_map(|parent| {
+        let name = path.strip_prefix(parent).ok()?.components().next()?;
+        Some(parent.join(name))
+    })
+}
+
+fn device(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
+/// Which drive `path` is on, and whether that drive is there now. `path` need not exist.
+fn place_of(path: &Path, parents: &[PathBuf]) -> Place {
+    let path = tidy(path);
+    if let Some(mount) = drive_folder(&path, parents) {
+        // A folder left behind by an unplugged drive is on its parent's disk.
+        let connected = match (device(&mount), mount.parent().and_then(device)) {
+            (Some(own), Some(parent)) => own != parent,
+            _ => false,
+        };
+        return Place { mount, connected };
+    }
+    // Elsewhere: climb from the deepest folder that exists to where the disk changes.
+    let mut at = path.as_path();
+    while device(at).is_none() {
+        match at.parent() {
+            Some(up) => at = up,
+            None => break,
+        }
+    }
+    let mut mount = std::fs::canonicalize(at).unwrap_or_else(|_| at.to_path_buf());
+    if let Some(drive) = drive_folder(&mount, parents) {
+        // A link into a drive.
+        return Place { mount: drive, connected: true };
+    }
+    while let Some(up) = mount.parent() {
+        if device(up) != device(&mount) {
+            break;
+        }
+        mount = up.to_path_buf();
+    }
+    // macOS keeps user files on a second volume of the startup disk, shown under
+    // `/Users` and other top folders: one disk to the user.
+    let data = device(Path::new("/System/Volumes/Data"));
+    if data.is_some() && device(&mount) == data {
+        mount = PathBuf::from("/");
+    }
+    Place { mount, connected: true }
+}
+
+/// A value from the property list `diskutil info -plist` prints.
+fn plist<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+    let rest = &xml[xml.find(&format!("<key>{key}</key>"))? + key.len() + 11..];
+    let rest = rest.trim_start();
+    if rest.starts_with("<true/>") {
+        return Some("true");
+    }
+    if rest.starts_with("<false/>") {
+        return Some("false");
+    }
+    let rest = rest.strip_prefix("<string>").or_else(|| rest.strip_prefix("<integer>"))?;
+    Some(&rest[..rest.find("</")?])
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Fill in a connected drive's name, filesystem and room from what `diskutil` printed.
+fn describe(volume: &mut VolumeSeen, xml: &str) {
+    let number = |key: &str| plist(xml, key).and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0);
+    if let Some(name) = plist(xml, "VolumeName").filter(|n| !n.is_empty()) {
+        volume.name = unescape(name);
+    }
+    volume.uuid = plist(xml, "VolumeUUID").map(str::to_string);
+    volume.fs = plist(xml, "FilesystemUserVisibleName")
+        .or_else(|| plist(xml, "FilesystemName"))
+        .map(unescape);
+    volume.writable = plist(xml, "WritableVolume").map(|v| v == "true");
+    volume.total_bytes = number("TotalSize");
+    // An APFS volume shares its container's free room and reports none of its own.
+    volume.free_bytes = number("APFSContainerFree").or_else(|| number("FreeSpace"));
+}
+
+/// A drive as it is now. Its details come from `diskutil`, so only on a Mac.
+fn volume(place: &Place) -> VolumeSeen {
+    let mount = place.mount.to_string_lossy().into_owned();
+    let name = match place.mount.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => "This computer".to_string(),
+    };
+    let mut volume = VolumeSeen {
+        mount,
+        name,
+        connected: place.connected,
+        ..Default::default()
+    };
+    if place.connected {
+        // The startup disk's own volume is sealed and read-only; files live on its
+        // data volume, which is the one to ask about.
+        let data = Path::new("/System/Volumes/Data");
+        let startup = place.mount == Path::new("/") && data.is_dir();
+        let ask = if startup { data } else { &place.mount };
+        let asked = Command::new("diskutil").args(["info", "-plist"]).arg(ask).output();
+        if let Ok(out) = asked.as_ref().map(|o| String::from_utf8_lossy(&o.stdout)) {
+            describe(&mut volume, &out);
+        }
+        if let Some(plain) = volume.name.strip_suffix(" - Data").filter(|_| startup) {
+            volume.name = plain.to_string();
+        }
+    }
+    volume
+}
+
+/// Where one torrent is and which of its wanted files are missing there.
+fn look(t: &ClientTorrent, resume: &Resume, place: &Place) -> TorrentSeen {
+    let on_disk = |idx: usize| {
+        let listed = resume.files.get(idx).map(String::as_str);
+        resume.folder.join(listed.unwrap_or(&t.meta.files[idx].path))
+    };
+    let unwanted: HashSet<u32> = resume.unwanted.iter().copied().collect();
+    let missing = place.connected.then(|| {
+        let wanted = (0..t.meta.files.len()).filter(|i| !unwanted.contains(&(*i as u32)));
+        wanted
+            .filter(|&i| {
+                let full = std::fs::metadata(on_disk(i)).is_ok_and(|m| m.is_file() && m.len() == t.meta.files[i].length);
+                !full
+            })
+            .map(|i| i as u32)
+            .collect()
+    });
+    let top = resume.name.as_deref().unwrap_or(&t.meta.name);
+    TorrentSeen {
+        hash: t.meta.info_hash.clone(),
+        mount: place.mount.to_string_lossy().into_owned(),
+        path: resume.folder.join(top).to_string_lossy().into_owned(),
+        added_at: resume.added_at,
+        done_at: resume.done_at,
+        complete: resume.complete,
+        unwanted: resume.unwanted.clone(),
+        missing,
+    }
+}
+
+/// Look for every torrent's files and gather the drives they are on.
+fn build_report(torrents: &[ClientTorrent], parents: &[PathBuf]) -> Report {
+    let mut report = Report::default();
+    let mut places: BTreeMap<PathBuf, Place> = BTreeMap::new();
+    for t in torrents {
+        let Some(resume) = &t.resume else {
+            report.unread.push(t.meta.info_hash.clone());
+            continue;
+        };
+        let place = places
+            .entry(resume.folder.clone())
+            .or_insert_with(|| place_of(&resume.folder, parents));
+        report.torrents.push(look(t, resume, place));
+    }
+    let mut drives: Vec<&Place> = places.values().collect();
+    drives.sort();
+    drives.dedup();
+    report.volumes = drives.into_iter().map(volume).collect();
+    report
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// What the scan found, in a few lines.
+fn summary(torrents: &[ClientTorrent], report: &Report) -> String {
+    let sizes: std::collections::HashMap<&str, &Metainfo> =
+        torrents.iter().map(|t| (t.meta.info_hash.as_str(), &t.meta)).collect();
+    let mut out = String::new();
+    for v in &report.volumes {
+        let here: Vec<&TorrentSeen> = report.torrents.iter().filter(|t| t.mount == v.mount).collect();
+        let wanted: u64 = here
+            .iter()
+            .map(|t| {
+                let skip: HashSet<u32> = t.unwanted.iter().copied().collect();
+                let files = sizes[t.hash.as_str()].files.iter().enumerate();
+                files
+                    .filter(|(i, f)| !f.pad && !skip.contains(&(*i as u32)))
+                    .map(|(_, f)| f.length)
+                    .sum::<u64>()
+            })
+            .sum();
+        let incomplete = here.iter().filter(|t| t.missing.as_ref().is_some_and(|m| !m.is_empty())).count();
+        let detail = if !v.connected {
+            "not connected, so its files were not looked for".to_string()
+        } else {
+            let room = match (v.free_bytes, v.total_bytes) {
+                (Some(free), Some(total)) => format!(", {} free of {}", gib(free), gib(total)),
+                _ => String::new(),
+            };
+            let fs = v.fs.as_deref().map(|f| format!(", {f}")).unwrap_or_default();
+            let read_only = if v.writable == Some(false) { ", read-only" } else { "" };
+            let gaps = match incomplete {
+                0 => "every file found".to_string(),
+                n => format!("{n} with files missing or unfinished"),
+            };
+            format!("{gaps}{fs}{read_only}{room}")
+        };
+        out += &format!("  {} ({}): {} torrents, {}; {detail}\n", v.name, v.mount, here.len(), gib(wanted));
+    }
+    if !report.unread.is_empty() {
+        out += &format!(
+            "  {} torrents have no readable record in the client yet; the next scan picks them up\n",
+            report.unread.len()
+        );
+    }
+    out
+}
+
+/// Ask the server; an error status becomes an error that says what the server said.
+async fn send(request: reqwest::RequestBuilder, server: &str) -> Result<Vec<u8>> {
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("can't reach bbt at {server}: is it running?"))?;
+    let status = response.status();
+    let body = response.bytes().await?.to_vec();
+    if !status.is_success() {
+        let said = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        let said = said.as_ref().and_then(|v| v["error"].as_str()).unwrap_or("no reason given");
+        bail!("bbt at {server} answered {status}: {said}");
+    }
+    Ok(body)
+}
+
+pub async fn run(opts: &Options) -> Result<()> {
+    let (torrents, unreadable) = read_client(&opts.client_dir)?;
+    let report = build_report(&torrents, &drive_parents());
+    println!("{} torrents in {}", torrents.len(), opts.client_dir.display());
+    if unreadable > 0 {
+        println!("  {unreadable} .torrent files could not be read and were skipped");
+    }
+    print!("{}", summary(&torrents, &report));
+    if opts.dry_run {
+        println!("Dry run: nothing was sent to bbt.");
+        return Ok(());
+    }
+    let server = opts.server.trim_end_matches('/');
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let known = send(http.get(format!("{server}/api/catalog/known")), server).await?;
+    let known: HashSet<String> = serde_json::from_slice::<serde_json::Value>(&known)?["hashes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let mut saved = 0;
+    for t in torrents.iter().filter(|t| !known.contains(&t.meta.info_hash)) {
+        let upload = http
+            .post(format!("{server}/api/catalog/torrents"))
+            .header(reqwest::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(t.bytes.clone());
+        send(upload, server).await?;
+        saved += 1;
+    }
+    let scan = http
+        .post(format!("{server}/api/catalog/scan"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&report)?);
+    let applied: Applied = serde_json::from_slice(&send(scan, server).await?)?;
+    println!(
+        "Sent to bbt: {saved} new .torrent files kept, {} torrents placed, {} tied to bbt's lists.",
+        applied.torrents, applied.linked
+    );
+    if applied.gone > 0 {
+        println!(
+            "{} torrents are no longer in the client; bbt keeps their last known place.",
+            applied.gone
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metainfo::testing::torrent;
+
+    fn resume_bytes(folder: &str, extra: &str) -> Vec<u8> {
+        format!("d11:destination{}:{folder}{extra}e", folder.len()).into_bytes()
+    }
+
+    fn client_torrent(name: &str, files: &[(&[&str], u64)], single: u64, resume: Option<Resume>) -> ClientTorrent {
+        let bytes = torrent(name, files, single);
+        let meta = metainfo::parse(&bytes).unwrap();
+        ClientTorrent { bytes, meta, resume }
+    }
+
+    #[test]
+    fn reads_the_clients_record() {
+        // Keys in the order the client writes them (sorted).
+        let r = parse_resume(&resume_bytes(
+            "/Volumes/Archive/dl",
+            "3:dndli0ei1ei1ee9:done-datei0e5:filesl8:Show/a.x8:Show/b.x8:Show/c.xe4:name4:Show8:progressd6:blocks3:alle",
+        ))
+        .unwrap();
+        assert_eq!(r.folder, Path::new("/Volumes/Archive/dl"));
+        assert_eq!(r.name.as_deref(), Some("Show"));
+        assert_eq!(r.files, ["Show/a.x", "Show/b.x", "Show/c.x"]);
+        assert_eq!(r.unwanted, [1, 2]);
+        assert_eq!((r.added_at, r.done_at), (None, None));
+        assert!(r.complete);
+        // Files left out: never every block, but finished once.
+        let r = parse_resume(&resume_bytes("/d", "10:added-datei50e9:done-datei70e8:progressd6:blocks2:\x0f\x00e")).unwrap();
+        assert_eq!((r.added_at, r.done_at, r.complete), (Some(50), Some(70), true));
+        let r = parse_resume(&resume_bytes("/d", "8:progressd6:blocks4:nonee")).unwrap();
+        assert!(!r.complete && r.files.is_empty() && r.unwanted.is_empty());
+        assert_eq!(parse_resume(b"de"), None);
+        assert_eq!(parse_resume(b"half a rec"), None);
+    }
+
+    #[test]
+    fn knows_a_drive_by_its_folder_even_when_unplugged() {
+        let parents = [PathBuf::from("/Volumes"), PathBuf::from("/home/me/.mounty")];
+        let drive = |p: &str| drive_folder(Path::new(p), &parents);
+        assert_eq!(drive("/Volumes/My Disk/dl/sub"), Some(PathBuf::from("/Volumes/My Disk")));
+        assert_eq!(drive("/home/me/.mounty/Old/x"), Some(PathBuf::from("/home/me/.mounty/Old")));
+        assert_eq!(drive("/home/me/dl"), None);
+        assert_eq!(drive("/Volumes"), None);
+        // No such drive here: named, and not connected.
+        let away = place_of(Path::new("/Volumes/bbt-test-no-such-drive/dl/../dl2"), &parents);
+        assert_eq!(away.mount, Path::new("/Volumes/bbt-test-no-such-drive"));
+        assert!(!away.connected);
+    }
+
+    #[test]
+    fn a_plain_folder_is_on_the_disk_that_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let parents = [dir.path().join("drives")];
+        // Neither folder exists yet: both are on the disk of the folder above them.
+        let a = place_of(&dir.path().join("a/b"), &parents);
+        let b = place_of(&dir.path().join("c"), &parents);
+        assert!(a.connected && a == b);
+        assert!(dir.path().canonicalize().unwrap().starts_with(&a.mount));
+        // A drive's folder that is only a folder is an unplugged drive.
+        std::fs::create_dir_all(dir.path().join("drives/Left/dl")).unwrap();
+        let left = place_of(&dir.path().join("drives/Left/dl"), &parents);
+        assert_eq!((left.mount, left.connected), (dir.path().join("drives/Left"), false));
+    }
+
+    #[test]
+    fn reports_missing_and_unfinished_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("dl");
+        std::fs::create_dir_all(folder.join("Show/sub")).unwrap();
+        std::fs::write(folder.join("Show/sub/full.mkv"), [0u8; 30]).unwrap();
+        std::fs::write(folder.join("Show/short.mkv"), [0u8; 5]).unwrap();
+        std::fs::write(folder.join("renamed.bin"), [0u8; 8]).unwrap();
+        let record = |unwanted: Vec<u32>| Resume {
+            folder: folder.clone(),
+            unwanted,
+            complete: true,
+            added_at: Some(9),
+            ..Default::default()
+        };
+        let show = client_torrent(
+            "Show",
+            &[(&["sub", "full.mkv"], 30), (&["short.mkv"], 20), (&["gone.mkv"], 10), (&["skipped.mkv"], 10)],
+            0,
+            Some(record(vec![3])),
+        );
+        // The client renamed this one: its record says where the file is.
+        let renamed = client_torrent(
+            "original.bin",
+            &[],
+            8,
+            Some(Resume {
+                name: Some("renamed.bin".into()),
+                files: vec!["renamed.bin".into()],
+                ..record(vec![])
+            }),
+        );
+        let away = client_torrent(
+            "Away.mkv",
+            &[],
+            7,
+            Some(Resume {
+                folder: dir.path().join("drives/Away/dl"),
+                ..record(vec![])
+            }),
+        );
+        let unread = client_torrent("New.mkv", &[], 7, None);
+        let torrents = [show, renamed, away, unread];
+        let report = build_report(&torrents, &[dir.path().join("drives")]);
+        let seen = |i: usize| report.torrents.iter().find(|t| t.hash == torrents[i].meta.info_hash).unwrap();
+        assert_eq!(seen(0).missing, Some(vec![1, 2]));
+        assert_eq!(seen(0).unwanted, [3]);
+        assert_eq!(seen(0).path, folder.join("Show").to_string_lossy());
+        assert!(seen(0).complete && seen(0).added_at == Some(9));
+        assert_eq!(seen(1).missing, Some(vec![]));
+        assert_eq!(seen(1).path, folder.join("renamed.bin").to_string_lossy());
+        assert_eq!(seen(2).missing, None);
+        assert_eq!(seen(2).mount, dir.path().join("drives/Away").to_string_lossy());
+        assert_eq!(report.unread, [torrents[3].meta.info_hash.clone()]);
+        // Two drives: the one holding the folder, and the one that is away.
+        assert_eq!(report.volumes.len(), 2);
+        let away = report.volumes.iter().find(|v| v.name == "Away").unwrap();
+        assert!(!away.connected && away.fs.is_none());
+        assert!(report.volumes.iter().any(|v| v.connected && v.mount == seen(0).mount));
+        let text = summary(&torrents, &report);
+        assert!(text.contains("Away") && text.contains("not connected"), "{text}");
+        assert!(text.contains("1 with files missing or unfinished"), "{text}");
+        assert!(text.contains("1 torrents have no readable record"), "{text}");
+    }
+
+    #[test]
+    fn reads_what_the_disk_tool_prints() {
+        let xml = "<dict>\n\t<key>APFSContainerFree</key>\n\t<integer>500</integer>\n\t<key>FilesystemName</key>\n\t<string>APFS</string>\n\
+            \t<key>FreeSpace</key>\n\t<integer>0</integer>\n\t<key>TotalSize</key>\n\t<integer>2000</integer>\n\
+            \t<key>VolumeName</key>\n\t<string>Films &amp; more</string>\n\t<key>VolumeUUID</key>\n\t<string>ABCD-12</string>\n\
+            \t<key>WritableVolume</key>\n\t<false/>\n</dict>";
+        let mut v = VolumeSeen { name: "x".into(), ..Default::default() };
+        describe(&mut v, xml);
+        assert_eq!(v.name, "Films & more");
+        assert_eq!((v.fs.as_deref(), v.uuid.as_deref()), (Some("APFS"), Some("ABCD-12")));
+        assert_eq!((v.total_bytes, v.free_bytes, v.writable), (Some(2000), Some(500), Some(false)));
+        // Nothing printed (not a Mac, or a drive the tool doesn't know): the name stays.
+        let mut v = VolumeSeen { name: "Old".into(), ..Default::default() };
+        describe(&mut v, "");
+        assert_eq!((v.name.as_str(), v.fs, v.total_bytes), ("Old", None, None));
+    }
+
+    #[test]
+    fn reads_the_clients_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Torrents")).unwrap();
+        std::fs::create_dir_all(dir.path().join("Resume")).unwrap();
+        std::fs::write(dir.path().join("Torrents/aa.torrent"), torrent("A.mkv", &[], 5)).unwrap();
+        std::fs::write(dir.path().join("Resume/aa.resume"), resume_bytes("/d", "")).unwrap();
+        std::fs::write(dir.path().join("Torrents/bb.torrent"), torrent("B.mkv", &[], 5)).unwrap();
+        std::fs::write(dir.path().join("Torrents/cc.torrent"), b"not a torrent").unwrap();
+        std::fs::write(dir.path().join("Torrents/notes.txt"), b"x").unwrap();
+        let (found, unreadable) = read_client(dir.path()).unwrap();
+        assert_eq!(unreadable, 1);
+        let names: Vec<(&str, bool)> = found.iter().map(|t| (t.meta.name.as_str(), t.resume.is_some())).collect();
+        assert_eq!(names, [("A.mkv", true), ("B.mkv", false)]);
+        assert!(read_client(&dir.path().join("nowhere")).is_err());
+    }
+}

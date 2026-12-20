@@ -20,6 +20,8 @@
 use crate::config;
 use crate::perf::{Event, Perf};
 use crate::tracker::Client;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -104,10 +106,82 @@ struct Downloads {
     wanting: u32,
 }
 
+/// What is going on right now, for the UI to show: every request that waits or is
+/// on its way, and every download in progress. Torrent ids only, like the log.
+#[derive(Default)]
+struct Board {
+    next: u64,
+    asks: BTreeMap<u64, Ask>,
+    runs: BTreeMap<u64, Run>,
+}
+
+struct Ask {
+    kind: &'static str,
+    id: Option<u64>,
+    step: Option<&'static str>,
+    /// `waiting` for its turn, `gap` before it may go, or `tracker` once sent.
+    state: &'static str,
+    asked: Instant,
+    since: Instant,
+}
+
+struct Run {
+    id: u64,
+    /// `requests`, or `countdown` while the tracker's timer runs.
+    state: &'static str,
+    started: Instant,
+    since: Instant,
+}
+
+/// One request on the board, from when it asks until its turn ends or it gives up.
+struct Listed<'a>(&'a Queue, u64);
+
+impl<'a> Listed<'a> {
+    fn new(
+        queue: &'a Queue,
+        kind: Kind,
+        id: Option<u64>,
+        step: Option<&'static str>,
+        asked: Instant,
+    ) -> Self {
+        let mut b = queue.board.lock().expect("board lock");
+        b.next += 1;
+        let key = b.next;
+        b.asks.insert(
+            key,
+            Ask {
+                kind: kind.name(),
+                id,
+                step,
+                state: "waiting",
+                asked,
+                since: asked,
+            },
+        );
+        Self(queue, key)
+    }
+
+    fn state(&self, state: &'static str) {
+        if let Some(a) = self.0.board.lock().expect("board lock").asks.get_mut(&self.1)
+            && a.state != state
+        {
+            a.state = state;
+            a.since = Instant::now();
+        }
+    }
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.0.board.lock().expect("board lock").asks.remove(&self.1);
+    }
+}
+
 pub struct Queue {
     /// `None` until the first request needs it.
     client: Mutex<Option<Client>>,
     downloads: watch::Sender<Downloads>,
+    board: std::sync::Mutex<Board>,
     gaps: Gaps,
     perf: Arc<Perf>,
 }
@@ -117,6 +191,7 @@ impl Queue {
         Self {
             client: Mutex::new(None),
             downloads: watch::Sender::new(Downloads::default()),
+            board: Default::default(),
             gaps,
             perf,
         }
@@ -134,14 +209,46 @@ impl Queue {
         self.take(kind, id, None, None).await
     }
 
+    /// What waits and what runs right now, oldest first (see [`Board`]).
+    pub fn now(&self) -> Value {
+        let b = self.board.lock().expect("board lock");
+        let ms = |t: Instant| t.elapsed().as_millis() as u64;
+        json!({
+            "requests": b.asks.values().map(|a| json!({
+                "kind": a.kind, "id": a.id, "step": a.step, "state": a.state,
+                "ms": ms(a.asked), "state_ms": ms(a.since),
+            })).collect::<Vec<_>>(),
+            "downloads": b.runs.values().map(|r| json!({
+                "id": r.id, "state": r.state, "ms": ms(r.started), "state_ms": ms(r.since),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     /// Start a download: from now until the returned value is dropped, list reading
     /// waits. The download's own requests take their turns through it.
     pub fn download(&self, id: u64) -> DownloadRun<'_> {
         self.downloads.send_modify(|d| d.running += 1);
+        let started = Instant::now();
+        let key = {
+            let mut b = self.board.lock().expect("board lock");
+            b.next += 1;
+            let key = b.next;
+            b.runs.insert(
+                key,
+                Run {
+                    id,
+                    state: "requests",
+                    started,
+                    since: started,
+                },
+            );
+            key
+        };
         DownloadRun {
             queue: self,
             id,
-            started: Instant::now(),
+            key,
+            started,
             queue_ms: AtomicU64::new(0),
             gap_ms: AtomicU64::new(0),
             tracker_ms: AtomicU64::new(0),
@@ -158,12 +265,14 @@ impl Queue {
         run: Option<&'a DownloadRun<'a>>,
     ) -> Turn<'a> {
         let asked = Instant::now();
+        let listed = Listed::new(self, kind, id, step, asked);
         let wanting = (kind == Kind::Download).then(|| Wanting::new(self));
         let gap = self.gaps.before(kind);
         let mut seen = self.downloads.subscribe();
         let mut gap_waited = Duration::ZERO;
         let mut guard = loop {
             // Downloads first.
+            listed.state("waiting");
             let _ = seen.wait_for(|d| !kind.waits_for(d)).await;
             let guard = self.client.lock().await;
             if kind.waits_for(&self.downloads.borrow()) {
@@ -179,6 +288,7 @@ impl Queue {
                 // gap is short and nothing goes before it anyway.
                 Some(at) if kind != Kind::Download => {
                     drop(guard);
+                    listed.state("gap");
                     let from = Instant::now();
                     tokio::select! {
                         _ = sleep_until(at) => {}
@@ -195,6 +305,7 @@ impl Queue {
         let before = guard
             .as_ref()
             .map_or((0, Duration::ZERO), |c| (c.requests(), c.gap_waited()));
+        listed.state("tracker");
         Turn {
             queue: self,
             kind,
@@ -208,6 +319,7 @@ impl Queue {
             before,
             guard,
             _wanting: wanting,
+            _listed: listed,
         }
     }
 }
@@ -230,6 +342,7 @@ pub struct Turn<'a> {
     before: (u32, Duration),
     guard: MutexGuard<'a, Option<Client>>,
     _wanting: Option<Wanting<'a>>,
+    _listed: Listed<'a>,
 }
 
 impl Turn<'_> {
@@ -299,6 +412,8 @@ impl Drop for Wanting<'_> {
 pub struct DownloadRun<'a> {
     queue: &'a Queue,
     id: u64,
+    /// Its place on the board.
+    key: u64,
     started: Instant,
     queue_ms: AtomicU64,
     gap_ms: AtomicU64,
@@ -319,7 +434,9 @@ impl DownloadRun<'_> {
     /// downloads and for details reads.
     pub async fn countdown(&self, wait: Duration) {
         let from = Instant::now();
+        self.state("countdown");
         sleep(wait).await;
+        self.state("requests");
         self.countdown_ms
             .fetch_add(from.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
@@ -327,6 +444,20 @@ impl DownloadRun<'_> {
     /// The file arrived. Without this the log counts the download as failed.
     pub fn done(&self) {
         self.ok.store(true, Ordering::Relaxed);
+    }
+
+    fn state(&self, state: &'static str) {
+        if let Some(r) = self
+            .queue
+            .board
+            .lock()
+            .expect("board lock")
+            .runs
+            .get_mut(&self.key)
+        {
+            r.state = state;
+            r.since = Instant::now();
+        }
     }
 
     fn add(&self, queue: Duration, gap: Duration, tracker: Duration) {
@@ -341,6 +472,12 @@ impl DownloadRun<'_> {
 impl Drop for DownloadRun<'_> {
     fn drop(&mut self) {
         self.queue.downloads.send_modify(|d| d.running -= 1);
+        self.queue
+            .board
+            .lock()
+            .expect("board lock")
+            .runs
+            .remove(&self.key);
         let ms = |n: &AtomicU64| Duration::from_millis(n.load(Ordering::Relaxed));
         self.queue.perf.record(Event::Download {
             id: self.id,
@@ -531,6 +668,28 @@ mod tests {
             .parse()
             .unwrap();
         assert!(waited >= 250, "{list}");
+    }
+
+    #[tokio::test]
+    async fn the_board_shows_what_waits_and_what_runs() {
+        let t = Fake::start(Duration::ZERO, NO_GAPS).await;
+        let look = async {
+            sleep(MS(250)).await;
+            t.queue.now()
+        };
+        let (_, _, now) = tokio::join!(
+            t.download("download-a", MS(400), "download-b"),
+            after(MS(100), t.ask(Kind::Pass, "list")),
+            look,
+        );
+        assert_eq!(now["downloads"][0]["state"], "countdown");
+        assert_eq!(now["requests"][0]["kind"], "pass");
+        assert_eq!(now["requests"][0]["state"], "waiting");
+        assert!(now["requests"][0]["ms"].as_u64().unwrap() >= 100);
+        // Nothing is left on it afterwards.
+        let after = t.queue.now();
+        assert_eq!(after["requests"], json!([]));
+        assert_eq!(after["downloads"], json!([]));
     }
 
     #[tokio::test]

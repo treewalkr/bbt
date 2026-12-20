@@ -31,6 +31,7 @@
     <div style="display:flex;gap:6px">
       <button id="syncBtn" style="flex:1">Sync now</button>
       <button id="spBtn" aria-label="Sync page" title="Sync page: background work, older uploads, activity"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="16" r="3"/><path d="M18 14.5V16l1 1"/></svg></button>
+      <button id="nowBtn" aria-label="What bbt is doing now" aria-expanded="false" aria-controls="now"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></button>
       <button id="setBtn" aria-label="Settings" title="Settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
     </div>
   </div>
@@ -158,6 +159,10 @@
   <form method="dialog" class="foot"><button value="stay" class="ir-primary">Keep reviewing</button><button value="leave">Leave without marking</button></form>
 </dialog>
 
+<aside class="now" id="now" aria-label="What bbt is doing now" hidden>
+  <header><b>Now</b><span id="nowPing"></span><button class="close" id="nowClose" aria-label="Close"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+  <div id="nowBody"></div>
+</aside>
 <div class="toast" id="toast" role="status"><span id="toastMsg"></span><button id="undoBtn">Undo</button></div>
 
 <dialog id="help">
@@ -204,6 +209,7 @@
       <button type="button" class="kb" data-k="search"></button><span>Search</span>
       <button type="button" class="kb" data-k="rail"></button><span>Hide or show the sidebar</span>
       <button type="button" class="kb" data-k="tools"></button><span>Minimize or show the toolbar</span>
+      <button type="button" class="kb" data-k="now"></button><span>Show what bbt is doing now</span>
     </div></section>
     <section><h4>Sort, then move to the next</h4><div class="keys">
       <button type="button" class="kb" data-k="viewed"></button><span>Viewed</span>

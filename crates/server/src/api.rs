@@ -1,8 +1,10 @@
 //! JSON API for the local inbox UI. Binds to localhost only (see `serve`).
 
+use crate::catalog::{Applied, Report};
 use crate::config::{self, Config};
 use crate::hosts;
 use crate::images::ImageCache;
+use crate::metainfo::{self, Metainfo};
 use crate::older;
 use crate::perf::{self, Perf};
 use crate::queries::{Filter, Mark, Sort, View};
@@ -12,8 +14,9 @@ use crate::store::Store;
 use crate::sync::{self, HARD_MAX_PAGES, Outcome};
 use crate::top;
 use crate::tracker;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -37,6 +40,8 @@ pub struct AppState {
     pub(crate) perf: Arc<Perf>,
     /// Posters and screenshots, saved next to the database.
     images: Arc<ImageCache>,
+    /// The .torrent file of every torrent in the catalog, next to the database.
+    torrents_dir: std::path::PathBuf,
 }
 
 impl AppState {
@@ -50,10 +55,11 @@ impl AppState {
         config: Option<Config>,
         gaps: Gaps,
     ) -> anyhow::Result<Arc<Self>> {
-        let dir = std::path::Path::new(db_path)
+        let beside = std::path::Path::new(db_path)
             .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("images");
+            .unwrap_or(std::path::Path::new("."));
+        let dir = beside.join("images");
+        let torrents_dir = beside.join("torrents");
         let tracker = config.as_ref().and_then(|c| {
             reqwest::Url::parse(&c.base_url)
                 .ok()?
@@ -67,6 +73,7 @@ impl AppState {
         let perf = Perf::beside(db_path);
         Ok(Arc::new(Self {
             images,
+            torrents_dir,
             db_path: db_path.into(),
             store: Mutex::new(Store::open(db_path)?),
             sync_lock: Mutex::new(()),
@@ -109,6 +116,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/torrents/{id}/history", get(history))
         .route("/api/activity", get(activity))
         .route("/api/perf", get(perf_summary).post(perf_report))
+        .route("/api/now", get(now_summary))
+        .route("/api/catalog", get(catalog))
+        .route("/api/catalog/known", get(catalog_known))
+        .route(
+            "/api/catalog/torrents",
+            post(catalog_keep).layer(DefaultBodyLimit::max(CATALOG_BODY_MAX)),
+        )
+        .route(
+            "/api/catalog/scan",
+            post(catalog_scan).layer(DefaultBodyLimit::max(CATALOG_BODY_MAX)),
+        )
         .with_state(state)
 }
 
@@ -1006,6 +1024,13 @@ async fn download(
         }
     };
     run.done();
+    // Keep a copy for the catalog, tied to this torrent. A file bbt can't read is
+    // passed on all the same.
+    if let Ok(meta) = metainfo::parse(&file.bytes)
+        && let Err(e) = keep_torrent_file(&s, &meta, &file.bytes, Some(id)).await
+    {
+        eprintln!("download {id}: couldn't keep the .torrent file: {e:#}");
+    }
     let disposition = format!(
         "attachment; filename=\"tracker-{id}.torrent\"; filename*=UTF-8''{}.torrent",
         percent_encode(&title)
@@ -1041,6 +1066,78 @@ async fn fetch_torrent_file(
             turn.client().finish_download(&pending).await
         }
     }
+}
+
+/// A .torrent file or a scan report can be far bigger than the other requests.
+const CATALOG_BODY_MAX: usize = 64 << 20;
+const TORRENT_TYPE: &str = "application/x-bittorrent";
+
+/// Save a .torrent file next to the database and add it to the catalog. The file
+/// goes first, so every torrent in the catalog has one. Returns whether it is new.
+async fn keep_torrent_file(
+    s: &AppState,
+    meta: &Metainfo,
+    bytes: &[u8],
+    torrent_id: Option<u64>,
+) -> anyhow::Result<bool> {
+    let file = s.torrents_dir.join(format!("{}.torrent", meta.info_hash));
+    if !tokio::fs::try_exists(&file).await.unwrap_or(false) {
+        tokio::fs::create_dir_all(&s.torrents_dir).await?;
+        // Under another name until it is whole.
+        let part = file.with_extension("part");
+        tokio::fs::write(&part, bytes).await?;
+        tokio::fs::rename(&part, &file).await?;
+    }
+    let now = chrono::Utc::now().timestamp();
+    s.store.lock().await.keep_torrent(meta, torrent_id, now)
+}
+
+/// The drives, every torrent in the catalog, and files held twice.
+async fn catalog(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    let store = s.store.lock().await;
+    let mut v = serde_json::to_value(store.catalog()?).map_err(|e| anyhow::anyhow!(e))?;
+    v["duplicates"] = serde_json::to_value(store.duplicates()?).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Json(v))
+}
+
+/// The torrents bbt already holds the .torrent file of, so a scan sends only new ones.
+async fn catalog_known(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    Ok(Json(json!({ "hashes": s.store.lock().await.held_hashes()? })))
+}
+
+/// Take a .torrent file from a scan. Only when sent as one: a web page open in the
+/// browser can't post this type to bbt without asking first, and bbt never says yes.
+async fn catalog_keep(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Value> {
+    if headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some(TORRENT_TYPE) {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!("send the file as {TORRENT_TYPE}"),
+        ));
+    }
+    let meta = metainfo::parse(&body).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let new = keep_torrent_file(&s, &meta, &body, None).await?;
+    Ok(Json(json!({ "hash": meta.info_hash, "new": new })))
+}
+
+/// Take in what `bbt-server scan` found on the disks.
+async fn catalog_scan(
+    State(s): State<Arc<AppState>>,
+    Json(report): Json<Report>,
+) -> ApiResult<Applied> {
+    let now = chrono::Utc::now().timestamp();
+    Ok(Json(s.store.lock().await.apply_report(&report, now)?))
+}
+
+/// What waits and what runs at this moment: tracker requests, downloads, and how
+/// many pictures are being read from their hosts. Torrent ids only.
+async fn now_summary(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let mut now = s.tracker.now();
+    now["images_fetching"] = json!(s.images.fetching());
+    Json(now)
 }
 
 /// The timing log in short: what to look at when something was slow (see `perf`).
@@ -1507,6 +1604,14 @@ mod tests {
         use std::sync::Mutex as StdMutex;
         use std::time::Duration;
 
+        // Torrent 2 comes as a real .torrent file, torrent 1 as bytes bbt can't read.
+        fn file_for(id: &str) -> Vec<u8> {
+            match id {
+                "2" => metainfo::testing::torrent("two.mkv", &[], 1),
+                _ => format!("torrent-{id}").into_bytes(),
+            }
+        }
+
         let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let tracker_app = Router::new()
             .route(
@@ -1558,7 +1663,7 @@ mod tests {
                         async move {
                             (
                                 [(header::CONTENT_TYPE, "application/x-bittorrent")],
-                                format!("torrent-{id}"),
+                                file_for(&id),
                             )
                         }
                     }
@@ -1622,7 +1727,16 @@ mod tests {
         assert_eq!(ct1, "application/x-bittorrent");
         assert_eq!(ct2, "application/x-bittorrent");
         assert_eq!(&b1[..], b"torrent-1");
-        assert_eq!(&b2[..], b"torrent-2");
+        assert_eq!(&b2[..], &file_for("2")[..]);
+
+        // The real one is now in the catalog as torrent 2, with its file kept; the
+        // unreadable one was passed on and nothing more.
+        let (_, v) = call(&app, "GET", "/api/catalog", None).await;
+        let held = v["held"].as_array().unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0]["name"].as_str(), held[0]["torrent_id"].as_u64()), (Some("two.mkv"), Some(2)));
+        let kept = dir.path().join("torrents").join(format!("{}.torrent", held[0]["hash"].as_str().unwrap()));
+        assert_eq!(std::fs::read(kept).unwrap(), file_for("2"));
 
         // Both countdown gates must be fetched before either final file request,
         // proving the tracker lock was released during the countdown wait.
@@ -1959,5 +2073,74 @@ mod tests {
         assert_eq!(v["by_event"]["click"]["first_byte_ms"]["max"], 7000);
         assert_eq!(v["by_event"]["image"]["n"], 1);
         assert_eq!(v["kept_days"], 3);
+    }
+
+    async fn post_torrent(app: &Router, content_type: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        let req = Request::post("/api/catalog/torrents")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn a_scan_fills_the_catalog() {
+        let (app, dir) = app().await;
+        let (_, v) = call(&app, "GET", "/api/catalog", None).await;
+        assert_eq!(v["scanned_at"], Value::Null);
+        assert!(v["held"].as_array().unwrap().is_empty());
+
+        // "Sample 1" is torrent 1's title, so the catalog ties them together.
+        let file = metainfo::testing::torrent("Sample 1", &[], 1);
+        let (st, v) = post_torrent(&app, TORRENT_TYPE, file.clone()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["new"], true);
+        let hash = v["hash"].as_str().unwrap().to_string();
+        let (_, v) = post_torrent(&app, TORRENT_TYPE, file.clone()).await;
+        assert_eq!(v["new"], false);
+        assert_eq!(std::fs::read(dir.path().join(format!("torrents/{hash}.torrent"))).unwrap(), file);
+        let (_, v) = call(&app, "GET", "/api/catalog/known", None).await;
+        assert_eq!(v["hashes"], json!([hash]));
+
+        let report = json!({
+            "volumes": [{"mount": "/Volumes/Archive", "name": "Archive", "connected": true, "fs": "ExFAT",
+                         "total_bytes": 1000, "free_bytes": 400}],
+            "torrents": [{"hash": hash, "mount": "/Volumes/Archive", "path": "/Volumes/Archive/Sample 1",
+                          "complete": true, "missing": []}],
+        });
+        let (st, v) = call(&app, "POST", "/api/catalog/scan", Some(report)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!((v["torrents"].as_u64(), v["linked"].as_u64()), (Some(1), Some(1)));
+
+        let (_, v) = call(&app, "GET", "/api/catalog", None).await;
+        assert!(v["scanned_at"].as_i64().is_some());
+        assert_eq!(v["volumes"][0]["name"], "Archive");
+        assert_eq!(v["volumes"][0]["torrents"], 1);
+        assert_eq!(v["held"][0]["state"], "found");
+        assert_eq!(v["held"][0]["torrent_id"], 1);
+        assert_eq!(v["duplicates"]["group_count"], 0);
+        // And the list says where torrent 1 is.
+        let (_, v) = call(&app, "GET", "/api/torrents?view=all", None).await;
+        let rows = v["torrents"].as_array().unwrap();
+        let one = rows.iter().find(|t| t["id"] == 1).unwrap();
+        assert_eq!(one["disk"][0]["drive"], "Archive");
+        assert_eq!(one["disk"][0]["path"], "/Volumes/Archive/Sample 1");
+        assert!(rows.iter().find(|t| t["id"] == 2).unwrap().get("disk").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_torrent_file_sent_as_one_is_kept() {
+        let (app, dir) = app().await;
+        let file = metainfo::testing::torrent("a.mkv", &[], 1);
+        // What a form on some web page could send.
+        let (st, _) = post_torrent(&app, "text/plain", file).await;
+        assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let (st, v) = post_torrent(&app, TORRENT_TYPE, b"<html>".to_vec()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"], "not a .torrent file");
+        assert!(!dir.path().join("torrents").exists());
     }
 }

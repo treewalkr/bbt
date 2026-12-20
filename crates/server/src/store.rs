@@ -152,6 +152,61 @@ CREATE TABLE activity (
 );
 ";
 
+/// The catalog (see `catalog`): drives, the torrents bbt holds the .torrent file of,
+/// and each of their files. `held` keeps a torrent's last known place after the
+/// torrent client forgets it.
+const SCHEMA_V12: &str = "
+CREATE TABLE volumes (
+    id          INTEGER PRIMARY KEY,
+    mount       TEXT    NOT NULL UNIQUE,
+    name        TEXT    NOT NULL,
+    uuid        TEXT,
+    fs          TEXT,
+    writable    INTEGER,
+    total_bytes INTEGER,
+    free_bytes  INTEGER,
+    connected   INTEGER NOT NULL DEFAULT 0,
+    seen_at     INTEGER
+);
+CREATE TABLE held (
+    hash         TEXT    PRIMARY KEY,
+    name         TEXT    NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    files        INTEGER NOT NULL,
+    piece_length INTEGER NOT NULL,
+    release      TEXT,
+    torrent_id   INTEGER REFERENCES torrents(id),
+    linked_by    TEXT,
+    saved_at     INTEGER NOT NULL,
+    in_client    INTEGER NOT NULL DEFAULT 0,
+    volume_id    INTEGER REFERENCES volumes(id),
+    path         TEXT,
+    added_at     INTEGER,
+    done_at      INTEGER,
+    complete     INTEGER NOT NULL DEFAULT 0,
+    wanted_files INTEGER,
+    wanted_bytes INTEGER,
+    found_files  INTEGER,
+    found_bytes  INTEGER,
+    checked_at   INTEGER,
+    scanned_at   INTEGER
+) WITHOUT ROWID;
+CREATE INDEX held_torrent ON held (torrent_id);
+CREATE INDEX held_release ON held (release);
+CREATE TABLE held_files (
+    hash       TEXT    NOT NULL REFERENCES held(hash),
+    idx        INTEGER NOT NULL,
+    path       TEXT    NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    pad        INTEGER NOT NULL,
+    wanted     INTEGER NOT NULL DEFAULT 1,
+    on_disk    INTEGER,
+    sig        TEXT,
+    PRIMARY KEY (hash, idx)
+) WITHOUT ROWID;
+CREATE INDEX held_files_size ON held_files (size_bytes);
+";
+
 /// Snapshots older than this are thinned to the last one of each day.
 pub const SNAPSHOT_FULL_DAYS: i64 = 45;
 
@@ -263,6 +318,12 @@ impl Store {
         if version < 11 {
             conn.execute_batch(SCHEMA_V11)?;
             conn.pragma_update(None, "user_version", 11)?;
+        }
+        if version < 12 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_V12)?;
+            tx.pragma_update(None, "user_version", 12)?;
+            tx.commit()?;
         }
         Ok(Self { conn })
     }

@@ -21,7 +21,7 @@ const MARKS = {
 const KEY_DEFAULTS = {
   next:"j", prev:"k", open:"l", site:"o", search:"/",
   viewed:"1", view_later:"2", download_later:"3", downloaded:"4", unmark:"0", bulk:"!", undo:"u",
-  rate:"r", select:"x", blur:"b", titles:"t", help:"?", swipe:"s", review:"i", rail:"[", tools:"]",
+  rate:"r", select:"x", blur:"b", titles:"t", help:"?", swipe:"s", review:"i", rail:"[", tools:"]", now:"q",
   lbPrev:"h", lbNext:"l", lbReveal:"v", lbFull:"f",
 };
 // The viewer has its own keys, so a key can mean one thing there and another in the list.
@@ -2360,6 +2360,78 @@ $("#syncBtn").onclick = doSync;
 $("#helpBtn").onclick = () => $("#help").showModal();
 $("#setBtn").onclick = () => $("#settings").showModal();
 
+/* ===== now: what waits and what runs =====
+   A small panel that stays open beside the list. bbt's side (tracker requests, downloads,
+   pictures it is reading from their hosts) is asked for once a second; the browser's side
+   (pictures and screenshot reads held here) is read from this page. Torrent ids only. */
+const NOW_OPEN = "bbt_now_open";
+const NOW = {t: null, server: null, took: null, asked: 0, busy: false};
+const secs = ms => ms < 950 ? `${Math.round(ms / 100) / 10} s` : ms < 60e3 ? `${Math.round(ms / 1000)} s` : `${Math.floor(ms / 60e3)} min ${Math.round(ms % 60e3 / 1000)} s`;
+const NOW_KIND = {download:"Download", details:"Screenshots", counts:"Counts", watch:"New uploads", sync:"Sync", top:"Most seeded", older:"Older page", backfill:"Older uploads", pass:"Count refresh", pass_old:"Count refresh (old)"};
+const NOW_STATE = {waiting:"waiting its turn", gap:"waiting out the gap", tracker:"at the tracker"};
+const nowLi = (go, what, when) => `<li class="${go ? "go" : "wait"}"><span>${esc(what)}</span><span>${esc(when)}</span></li>`;
+const nowList = (title, rows, none) => `<h5>${title}</h5>${rows.length ? `<ul>${rows.join("")}</ul>` : `<div class="none">${none}</div>`}`;
+function renderNow() {
+  if ($("#now").hidden) return;
+  const sv = NOW.server, late = NOW.busy ? performance.now() - NOW.asked : 0;
+  const ping = $("#nowPing");
+  ping.textContent = late > 1500 ? `bbt hasn't answered for ${secs(late)}` : NOW.took == null ? "" : `bbt answered in ${Math.round(NOW.took)} ms`;
+  ping.classList.toggle("late", late > 1500 || NOW.took > 1000);
+  // downloads: bbt's, then any clicked here that bbt hasn't got yet
+  const runs = sv?.downloads ?? [], atBbt = new Set(runs.map(r => r.id));
+  const dls = runs.map(r => nowLi(r.state !== "countdown", `#${r.id} ${r.state === "countdown" ? "the tracker's countdown" : "asking the tracker"}`, secs(r.ms)));
+  for (const id of S.downloading) if (!atBbt.has(id)) dls.push(nowLi(false, `#${id} clicked, not at bbt yet`, ""));
+  const reqs = (sv?.requests ?? []).map(q => nowLi(q.state === "tracker",
+    `${NOW_KIND[q.kind] ?? q.kind}${q.id ? ` #${q.id}` : ""}${q.step ? ` (${q.step})` : ""}: ${NOW_STATE[q.state] ?? q.state}`, secs(q.ms)));
+  // screenshot reads held in this page
+  const reads = [];
+  for (const [id, why] of detailsBusy) if (!detailsWait.some(w => w[0] === id)) reads.push(nowLi(true, `#${id} asked`, why === "tracker" ? "from the tracker" : ""));
+  for (const [id] of detailsWait) reads.push(nowLi(false, `#${id} waiting here`, ""));
+  // pictures
+  const kinds = [...imgBusy.values()], shots = kinds.filter(k => k === "shot").length, ahead = kinds.length - shots;
+  // A poster far down the list has its address but isn't asked for until it is scrolled near,
+  // and the browser doesn't say which is which: count the ones near the screen.
+  let other = 0;
+  for (const img of document.images) {
+    if (img.complete || !img.hasAttribute("src") || imgBusy.has(img)) continue;
+    if (img.loading === "lazy") {
+      const r = (img.closest("[data-id]") ?? img).getBoundingClientRect();
+      if (r.bottom < -2500 || r.top > innerHeight + 2500 || !r.width) continue;
+    }
+    other++;
+  }
+  const aheadWait = [...wants.values()].reduce((n, l) => n + l.length, 0);
+  const pics = [];
+  if (shots) pics.push(nowLi(true, "Screenshots in details", `${shots} loading`));
+  if (ahead) pics.push(nowLi(true, "Fetched ahead", `${ahead} loading`));
+  if (other) pics.push(nowLi(true, "Posters and the picture shown", `about ${other} loading`));
+  if (nearShots.size) pics.push(nowLi(false, "Screenshots near the screen", `${nearShots.size} waiting`));
+  if (aheadWait) pics.push(nowLi(false, "To fetch ahead", `${aheadWait} waiting`));
+  if (sv?.images_fetching) pics.push(nowLi(true, "bbt reading from image hosts", `${sv.images_fetching}`));
+  $("#nowBody").innerHTML = nowList("Downloads", dls, "None")
+    + nowList("Tracker requests", reqs, sv ? "None" : "…")
+    + nowList("Screenshot reads from this page", reads, "None")
+    + nowList("Pictures", pics, "None loading or waiting");
+}
+async function askNow() {
+  if (NOW.busy) return renderNow(); // still waiting for the last answer: that wait is shown
+  NOW.busy = true; NOW.asked = performance.now();
+  try { NOW.server = await api("GET", "/api/now"); NOW.took = performance.now() - NOW.asked; }
+  catch { NOW.server = null; NOW.took = null; }
+  NOW.busy = false;
+  renderNow();
+}
+function setNow(on) {
+  $("#now").hidden = !on; $("#nowBtn").ariaExpanded = String(on);
+  localStorage.setItem(NOW_OPEN, on ? "1" : "0");
+  clearInterval(NOW.t); NOW.t = null;
+  if (!on) return;
+  NOW.t = setInterval(() => { if (!document.hidden) askNow(); }, 1000);
+  renderNow(); askNow();
+}
+$("#nowBtn").onclick = () => setNow($("#now").hidden);
+$("#nowClose").onclick = () => setNow(false);
+
 /* ===== sync page ===== */
 const SP = {data: null, timer: null, busy: false};
 const fmtDay = t => new Date(t * 1000).toLocaleDateString("en-GB", {day:"numeric", month:"short", year:"numeric", timeZone:"Asia/Bangkok"});
@@ -2571,6 +2643,7 @@ document.addEventListener("keydown", e => {
   else if (hit("review", e)) openReview();
   else if (hit("rail", e)) toggleRail();
   else if (hit("tools", e) && !matchMedia("(max-width:760px)").matches) setToolsMin(!toolsMin());
+  else if (hit("now", e)) setNow($("#now").hidden);
 });
 
 /* ===== key editor (in the Keyboard dialog) ===== */
@@ -2579,7 +2652,7 @@ const ACTION_NAMES = {
   next:"Next torrent", prev:"Previous torrent", open:"Open details", site:"Open on the tracker", search:"Search",
   viewed:"Viewed", view_later:"View later", download_later:"Download later", downloaded:"Downloaded",
   unmark:"Back to New", bulk:"Mark the day viewed", undo:"Undo", rate:"Rate", select:"Select",
-  blur:"Blur posters", titles:"Blur titles", help:"Keyboard help", swipe:"Swipe mode", review:"Image review", rail:"Hide or show the sidebar", tools:"Minimize or show the toolbar",
+  blur:"Blur posters", titles:"Blur titles", help:"Keyboard help", swipe:"Swipe mode", review:"Image review", rail:"Hide or show the sidebar", tools:"Minimize or show the toolbar", now:"Show what bbt is doing now",
   lbPrev:"Previous screenshot", lbNext:"Next screenshot", lbReveal:"Show a blurred screenshot", lbFull:"Full size or fit",
 };
 function saveKeys() {
@@ -2598,6 +2671,7 @@ function renderKeys() {
   $("#kbViewerJK").textContent = `${keyOf("next")} ${keyOf("prev")}`;
   $("#kbReset").disabled = Object.entries(KEYS).every(([a, k]) => k === KEY_DEFAULTS[a]);
   $("#q").placeholder = touch() ? "Search titles or uploaders" : `Search titles or uploaders  ( ${keyOf("search")} )`;
+  $("#nowBtn").title = touch() ? "What bbt is doing now" : `What bbt is doing now (${keyOf("now")})`;
   $("#helpBtn").title = touch() ? "How to use bbt by touch" : `Keyboard shortcuts (${keyOf("help")})`;
   $("#helpBtn").textContent = touch() ? "Help" : "?";
   $("#lbReveal").textContent = touch() ? "Show image" : `Show image (${keyOf("lbReveal")})`;
@@ -2667,6 +2741,7 @@ $("#help").addEventListener("close", () => { stopCapture(); kbMsg("Click a key t
   $("#sHide").checked = localStorage.getItem("bbt_hide_titles") === "1";
   $("#sAway").value = $(`#sAway option[value="${awayMin()}"]`) ? String(awayMin()) : "0";
   armAway();
+  if (localStorage.getItem(NOW_OPEN) === "1") setNow(true);
   $("#from").max = dayKey(nowSec());
   await loadModels();
   const sort = localStorage.getItem("bbt_sort"), range = localStorage.getItem("bbt_range");

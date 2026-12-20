@@ -151,6 +151,9 @@ pub struct TorrentRow {
     /// Other uploads of the same release, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<OtherUpload>,
+    /// Copies in the catalog: of this torrent, then of other uploads of its release.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disk: Vec<crate::catalog::DiskCopy>,
 }
 
 /// Another torrent with the same release code.
@@ -271,6 +274,7 @@ impl Store {
             rows.truncate(limit as usize);
         }
         self.attach_others(&mut rows)?;
+        self.attach_disk(&mut rows)?;
         Ok(rows)
     }
 
@@ -577,6 +581,7 @@ fn row_to_torrent(r: &Row) -> rusqlite::Result<TorrentRow> {
         score: None,
         leech_change: None,
         others: Vec::new(),
+        disk: Vec::new(),
     })
 }
 

@@ -76,14 +76,24 @@ impl ImageCache {
             .entry(key.clone())
             .or_default()
             .clone();
-        let guard = lock.lock().await;
-        let got = match self.read(&key).await {
+        // Taken off the list when this asker is done, or gives up (the browser moved on).
+        struct Listed<'a>(&'a ImageCache, &'a str);
+        impl Drop for Listed<'_> {
+            fn drop(&mut self) {
+                self.0.inflight.lock().expect("inflight lock").remove(self.1);
+            }
+        }
+        let _listed = Listed(self, &key);
+        let _guard = lock.lock().await;
+        match self.read(&key).await {
             Some(hit) => Some(hit), // another asker just saved it
             None => self.fetch_and_save(url, &key).await,
-        };
-        drop(guard);
-        self.inflight.lock().expect("inflight lock").remove(&key);
-        got
+        }
+    }
+
+    /// How many images are being read from their hosts right now.
+    pub fn fetching(&self) -> usize {
+        self.inflight.lock().expect("inflight lock").len()
     }
 
     /// Save these images in the background, so they are ready before they are shown.

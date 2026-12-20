@@ -5,7 +5,7 @@ use bbt_server::store::Store;
 use bbt_server::sync::{HARD_MAX_PAGES, Outcome};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n  bbt-server evaluate [--days N]   (compare ranking models against your marks)\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.";
+const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n  bbt-server evaluate [--days N]   (compare ranking models against your marks)\n  bbt-server scan [--dry-run] [--server URL] [--client-dir DIR]\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.\n    scan reads Transmission's records and the disks on this machine and tells bbt\n    (default http://localhost:24781) where each torrent is. --dry-run only prints.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -15,6 +15,7 @@ async fn main() -> Result<()> {
         Some("sync") => sync_cmd(&args[1..]).await,
         Some("serve") => serve_cmd(&args[1..]).await,
         Some("evaluate") => evaluate_cmd(&args[1..]),
+        Some("scan") => scan_cmd(&args[1..]).await,
         _ => bail!(USAGE),
     }
 }
@@ -32,6 +33,30 @@ fn evaluate_cmd(args: &[String]) -> Result<()> {
     let report = bbt_server::evaluate::report(&store, chrono::Utc::now().timestamp(), days)?;
     print!("{}", bbt_server::evaluate::render(&report));
     Ok(())
+}
+
+/// Tell bbt where the torrent client's torrents are. Reads the client's records and
+/// the disks; needs no tracker settings and never opens the database.
+async fn scan_cmd(args: &[String]) -> Result<()> {
+    let mut opts = bbt_server::scan::Options {
+        server: bbt_server::scan::DEFAULT_SERVER.into(),
+        client_dir: Default::default(),
+        dry_run: false,
+    };
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--dry-run" => opts.dry_run = true,
+            "--server" => opts.server = rest.next().context(USAGE)?.clone(),
+            "--client-dir" => opts.client_dir = rest.next().context(USAGE)?.into(),
+            _ => bail!(USAGE),
+        }
+    }
+    if opts.client_dir.as_os_str().is_empty() {
+        opts.client_dir = bbt_server::scan::default_client_dir()
+            .context("can't find Transmission's folder: name it with --client-dir")?;
+    }
+    bbt_server::scan::run(&opts).await
 }
 
 async fn sync_cmd(args: &[String]) -> Result<()> {
