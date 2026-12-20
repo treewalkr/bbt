@@ -14,6 +14,7 @@ use crate::store::Store;
 use crate::sync::{self, HARD_MAX_PAGES, Outcome};
 use crate::top;
 use crate::tracker;
+use crate::transmission::{self, Transmission};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -42,18 +43,40 @@ pub struct AppState {
     images: Arc<ImageCache>,
     /// The .torrent file of every torrent in the catalog, next to the database.
     torrents_dir: std::path::PathBuf,
+    /// The torrent client's remote control. `None`: downloads are saved as files for
+    /// its watch folder, and no file can be left out.
+    transmission: Option<Transmission>,
 }
 
 impl AppState {
     pub fn new(db_path: &str, config: Option<Config>) -> anyhow::Result<Arc<Self>> {
-        Self::with_gaps(db_path, config, Gaps::default())
+        Self::build(db_path, config, Gaps::default(), None)
+    }
+
+    /// [`AppState::new`] for a server that can reach the torrent client.
+    pub fn with_client(
+        db_path: &str,
+        config: Option<Config>,
+        transmission: Option<Transmission>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::build(db_path, config, Gaps::default(), transmission)
     }
 
     /// [`AppState::new`] with other request gaps, so tests don't wait for seconds.
+    #[cfg(test)]
     pub(crate) fn with_gaps(
         db_path: &str,
         config: Option<Config>,
         gaps: Gaps,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::build(db_path, config, gaps, None)
+    }
+
+    pub(crate) fn build(
+        db_path: &str,
+        config: Option<Config>,
+        gaps: Gaps,
+        transmission: Option<Transmission>,
     ) -> anyhow::Result<Arc<Self>> {
         let beside = std::path::Path::new(db_path)
             .parent()
@@ -74,6 +97,7 @@ impl AppState {
         Ok(Arc::new(Self {
             images,
             torrents_dir,
+            transmission,
             db_path: db_path.into(),
             store: Mutex::new(Store::open(db_path)?),
             sync_lock: Mutex::new(()),
@@ -112,6 +136,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/rank/report", get(rank_report))
         .route("/api/torrents/{id}/details", get(details))
         .route("/api/torrents/{id}/download", get(download))
+        .route("/api/torrents/{id}/check", post(check))
+        .route("/api/torrents/{id}/send", post(send))
+        .route("/api/torrents/{id}/file", get(kept_file))
         .route("/api/torrents/{id}/refresh", post(refresh))
         .route("/api/torrents/{id}/history", get(history))
         .route("/api/activity", get(activity))
@@ -147,6 +174,13 @@ impl IntoResponse for ApiError {
 impl From<tracker::Error> for ApiError {
     fn from(e: tracker::Error) -> Self {
         Self(StatusCode::BAD_GATEWAY, format!("tracker: {e}"))
+    }
+}
+
+impl From<transmission::Error> for ApiError {
+    fn from(e: transmission::Error) -> Self {
+        // Said as it is: the browser shows these words.
+        Self(StatusCode::BAD_GATEWAY, e.to_string())
     }
 }
 
@@ -998,17 +1032,44 @@ async fn download(
     State(s): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
+    let (bytes, _) = fetch_and_keep(&s, id).await?;
+    torrent_response(&s, id, bytes).await
+}
+
+/// Get torrent `id`'s .torrent file from the tracker, by a fresh signed link from its
+/// details page, and keep a copy for the catalog, tied to the torrent. A file bbt
+/// can't read comes back without its metainfo and is not kept.
+async fn fetch_and_keep(s: &AppState, id: u64) -> Result<(Vec<u8>, Option<Metainfo>), ApiError> {
     // From here to the file this download's requests go before any other, and list
     // reading waits (see `queue`).
     let run = s.tracker.download(id);
     // Only the signed link is wanted: the image hosts behind the screenshots are not asked.
-    let d = read_details_page(&s, id, Reader::Download(&run)).await?;
+    let d = read_details_page(s, id, Reader::Download(&run)).await?;
     let path = d.download_path.ok_or_else(|| {
         ApiError(
             StatusCode::BAD_GATEWAY,
             "no download link on the details page".into(),
         )
     })?;
+    let file = match fetch_torrent_file(&run, &path).await {
+        Ok(file) => file,
+        Err(e) => {
+            keep_unexpected_page(s, id, &e);
+            return Err(e.into());
+        }
+    };
+    run.done();
+    let meta = metainfo::parse(&file.bytes).ok();
+    if let Some(meta) = &meta
+        && let Err(e) = keep_torrent_file(s, meta, &file.bytes, Some(id)).await
+    {
+        eprintln!("download {id}: couldn't keep the .torrent file: {e:#}");
+    }
+    Ok((file.bytes, meta))
+}
+
+/// A .torrent file for the browser to save, named after the torrent's title.
+async fn torrent_response(s: &AppState, id: u64, bytes: Vec<u8>) -> Result<Response, ApiError> {
     let title = s
         .store
         .lock()
@@ -1016,36 +1077,162 @@ async fn download(
         .torrent_ref(id)?
         .map(|(_, t)| t)
         .unwrap_or_default();
-    let file = match fetch_torrent_file(&run, &path).await {
-        Ok(file) => file,
-        Err(e) => {
-            keep_unexpected_page(&s, id, &e);
-            return Err(e.into());
-        }
-    };
-    run.done();
-    // Keep a copy for the catalog, tied to this torrent. A file bbt can't read is
-    // passed on all the same.
-    if let Ok(meta) = metainfo::parse(&file.bytes)
-        && let Err(e) = keep_torrent_file(&s, &meta, &file.bytes, Some(id)).await
-    {
-        eprintln!("download {id}: couldn't keep the .torrent file: {e:#}");
-    }
     let disposition = format!(
         "attachment; filename=\"tracker-{id}.torrent\"; filename*=UTF-8''{}.torrent",
         percent_encode(&title)
     );
-    let mut resp = file.bytes.into_response();
+    let mut resp = bytes.into_response();
     let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-bittorrent"),
-    );
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(TORRENT_TYPE));
     h.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&disposition).map_err(|e| anyhow::anyhow!(e))?,
     );
     Ok(resp)
+}
+
+/// The .torrent file kept when torrent `id` was last downloaded or checked, with its
+/// metainfo. `None` when there is none bbt can read.
+async fn kept_torrent(s: &AppState, id: u64) -> anyhow::Result<Option<(Vec<u8>, Metainfo)>> {
+    let Some(hash) = s.store.lock().await.kept_download(id)? else {
+        return Ok(None);
+    };
+    let file = s.torrents_dir.join(format!("{hash}.torrent"));
+    let Ok(bytes) = tokio::fs::read(&file).await else {
+        return Ok(None);
+    };
+    Ok(metainfo::parse(&bytes)
+        .ok()
+        .filter(|meta| meta.info_hash == hash)
+        .map(|meta| (bytes, meta)))
+}
+
+/// How long the check waits for the torrent client before going on without it.
+const CLIENT_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Nothing is asked of the caller; the body only has to be JSON, which a web page
+/// open in the browser can't post to bbt without asking first.
+#[derive(Deserialize)]
+struct CheckBody {}
+
+/// The download check: get torrent `id`'s .torrent file (the kept one, else from the
+/// tracker) and say which of its files you have. Nothing goes to the torrent client.
+async fn check(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(CheckBody {}): Json<CheckBody>,
+) -> ApiResult<Value> {
+    let (meta, kept) = match kept_torrent(&s, id).await? {
+        Some((_, meta)) => (meta, true),
+        None => match fetch_and_keep(&s, id).await? {
+            (_, Some(meta)) => (meta, false),
+            (_, None) => {
+                return Err(ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "bbt can't read this .torrent file, so it can't check it".into(),
+                ));
+            }
+        },
+    };
+    let (found, scanned_at) = {
+        let store = s.store.lock().await;
+        (store.check(&meta.info_hash, id)?, store.scanned_at()?)
+    };
+    let found = found.ok_or_else(|| anyhow::anyhow!("the .torrent file was not kept"))?;
+    let mut v = serde_json::to_value(found).map_err(|e| anyhow::anyhow!(e))?;
+    // What "you have" rests on: nothing is a copy before the first scan.
+    v["scanned_at"] = json!(scanned_at);
+    // No tracker request was made: the file was kept from an earlier check.
+    v["kept"] = json!(kept);
+    v["transmission"] = match &s.transmission {
+        None => json!({ "on": false }),
+        Some(client) => {
+            let asked = tokio::time::timeout(CLIENT_WAIT, async {
+                tokio::try_join!(client.find(&meta.info_hash), client.room())
+            });
+            match asked.await {
+                Ok(Ok((has, room))) => json!({ "on": true, "has": has, "room": room }),
+                Ok(Err(e)) => json!({ "on": true, "error": e.to_string() }),
+                Err(_) => {
+                    json!({ "on": true, "error": transmission::Error::Unreachable.to_string() })
+                }
+            }
+        }
+    };
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct SendBody {
+    /// The torrent the check was of.
+    hash: String,
+    /// Files to leave out, by their place in the torrent.
+    #[serde(default)]
+    skip: Vec<u32>,
+}
+
+/// Hand a checked torrent to the torrent client, leaving out the files at `skip`.
+/// Padding goes the way of the file before it.
+async fn send(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(body): Json<SendBody>,
+) -> ApiResult<Value> {
+    let Some(client) = &s.transmission else {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Transmission's address is not set (TRANSMISSION_RPC_URL in .env).".into(),
+        ));
+    };
+    let kept = kept_torrent(&s, id).await?;
+    let Some((bytes, meta)) = kept.filter(|(_, meta)| meta.info_hash == body.hash) else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "bbt has no checked .torrent file for this: check it again".into(),
+        ));
+    };
+    let skip: std::collections::HashSet<u32> = body.skip.iter().copied().collect();
+    let asked = |idx: &u32| meta.files.get(*idx as usize).is_some_and(|f| !f.pad);
+    if !skip.iter().all(asked) {
+        return Err(ApiError::bad_request("no such file in this torrent"));
+    }
+    let (mut unwanted, mut wanted, mut left) = (Vec::new(), 0u32, false);
+    for (idx, file) in meta.files.iter().enumerate() {
+        if !file.pad {
+            left = skip.contains(&(idx as u32));
+            wanted += u32::from(!left);
+        }
+        if left {
+            unwanted.push(idx as u32);
+        }
+    }
+    if wanted == 0 {
+        return Err(ApiError::bad_request(
+            "every file is left out, so there is nothing to send",
+        ));
+    }
+    let added = client.add(&bytes, &unwanted).await?;
+    Ok(Json(json!({
+        "name": added.name,
+        "duplicate": added.duplicate,
+        "files": wanted,
+        "skipped": skip.len(),
+    })))
+}
+
+/// The .torrent file kept by the check, for the browser to save: the way round a
+/// torrent client that isn't answering. No tracker request.
+async fn kept_file(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Response, ApiError> {
+    let Some((bytes, _)) = kept_torrent(&s, id).await? else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "bbt has no .torrent file kept for this".into(),
+        ));
+    };
+    torrent_response(&s, id, bytes).await
 }
 
 async fn fetch_torrent_file(
@@ -1102,7 +1289,9 @@ async fn catalog(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
 
 /// The torrents bbt already holds the .torrent file of, so a scan sends only new ones.
 async fn catalog_known(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(json!({ "hashes": s.store.lock().await.held_hashes()? })))
+    Ok(Json(
+        json!({ "hashes": s.store.lock().await.held_hashes()? }),
+    ))
 }
 
 /// Take a .torrent file from a scan. Only when sent as one: a web page open in the
@@ -1112,7 +1301,11 @@ async fn catalog_keep(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Value> {
-    if headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some(TORRENT_TYPE) {
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some(TORRENT_TYPE)
+    {
         return Err(ApiError(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             format!("send the file as {TORRENT_TYPE}"),
@@ -1734,8 +1927,14 @@ mod tests {
         let (_, v) = call(&app, "GET", "/api/catalog", None).await;
         let held = v["held"].as_array().unwrap();
         assert_eq!(held.len(), 1);
-        assert_eq!((held[0]["name"].as_str(), held[0]["torrent_id"].as_u64()), (Some("two.mkv"), Some(2)));
-        let kept = dir.path().join("torrents").join(format!("{}.torrent", held[0]["hash"].as_str().unwrap()));
+        assert_eq!(
+            (held[0]["name"].as_str(), held[0]["torrent_id"].as_u64()),
+            (Some("two.mkv"), Some(2))
+        );
+        let kept = dir
+            .path()
+            .join("torrents")
+            .join(format!("{}.torrent", held[0]["hash"].as_str().unwrap()));
         assert_eq!(std::fs::read(kept).unwrap(), file_for("2"));
 
         // Both countdown gates must be fetched before either final file request,
@@ -1858,10 +2057,12 @@ mod tests {
                             let id = q["id"].clone();
                             note(&seen, format!("file:{id}"));
                             async move {
-                                (
-                                    [(header::CONTENT_TYPE, "application/x-bittorrent")],
-                                    format!("torrent-{id}"),
-                                )
+                                // Torrent 2's is a real .torrent file; torrent 1's is not.
+                                let file = match id.as_str() {
+                                    "2" => metainfo::testing::torrent("Sample 2", &[], 5),
+                                    _ => format!("torrent-{id}").into_bytes(),
+                                };
+                                ([(header::CONTENT_TYPE, "application/x-bittorrent")], file)
                             }
                         }
                     }),
@@ -2075,6 +2276,260 @@ mod tests {
         assert_eq!(v["kept_days"], 3);
     }
 
+    /// A server with no tracker and torrent 1's .torrent file kept, as a download
+    /// through bbt leaves it. Returns the file and its info-hash too.
+    async fn checked_app(
+        files: &[(&[&str], u64)],
+        client: Option<Transmission>,
+    ) -> (Router, Arc<AppState>, tempfile::TempDir, Vec<u8>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let state = AppState::build(path.to_str().unwrap(), None, NO_GAPS, client).unwrap();
+        let listed = [torrent(1, 100), torrent(2, 200)];
+        (state.store.lock().await)
+            .upsert_torrents(&listed, 300)
+            .unwrap();
+        let file = metainfo::testing::torrent("New", files, 0);
+        let meta = metainfo::parse(&file).unwrap();
+        keep_torrent_file(&state, &meta, &file, Some(1))
+            .await
+            .unwrap();
+        (router(state.clone()), state, dir, file, meta.info_hash)
+    }
+
+    const BIG: u64 = 40 << 20;
+
+    #[tokio::test]
+    async fn the_check_says_which_files_you_have() {
+        let files: [(&[&str], u64); 3] = [
+            (&["a.mkv"], BIG),
+            (&["b.mkv"], BIG + 5),
+            (&["cover.jpg"], 1000),
+        ];
+        let (app, state, _dir, _, hash) = checked_app(&files, None).await;
+        // Two torrents you have: one whose file is `a.mkv` under another name, by
+        // its piece hashes, and one with a file of `b.mkv`'s size and other content.
+        let old = metainfo::testing::torrent("old.mkv", &[], BIG);
+        let other = metainfo::testing::torrent_of("other.mkv", &[], BIG + 5, 1);
+        let mut held = Vec::new();
+        for file in [&old, &other] {
+            let meta = metainfo::parse(file).unwrap();
+            keep_torrent_file(&state, &meta, file, None).await.unwrap();
+            held.push(meta.info_hash);
+        }
+        // Their .torrent files alone are no copies: no scan has seen them.
+        let (st, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            (&v["hash"], &v["name"], &v["kept"]),
+            (&json!(hash), &json!("New"), &json!(true))
+        );
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().all(|f| f["copy"].is_null()));
+        assert_eq!(v["transmission"], json!({ "on": false }));
+        assert_eq!(v["scanned_at"], Value::Null);
+
+        let report = json!({
+            "volumes": [{"mount": "/Volumes/Archive", "name": "Archive", "connected": true},
+                        {"mount": "/Volumes/Away", "name": "Away", "connected": false}],
+            "torrents": [
+                {"hash": held[0], "mount": "/Volumes/Archive", "path": "/Volumes/Archive/dl/old.mkv",
+                 "complete": true, "unfinished": [], "missing": []},
+                {"hash": held[1], "mount": "/Volumes/Away", "path": "/Volumes/Away/other.mkv",
+                 "complete": true, "unfinished": []}],
+        });
+        call(&app, "POST", "/api/catalog/scan", Some(report)).await;
+        let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert!(v["scanned_at"].as_i64().is_some());
+        let a = &v["files"][0];
+        assert_eq!(
+            (&a["idx"], &a["path"], &a["small"]),
+            (&json!(0), &json!("New/a.mkv"), &json!(false))
+        );
+        assert_eq!(a["copy"]["proved"], true);
+        assert_eq!(a["copy"]["drive"], "Archive");
+        assert_eq!(a["copy"]["path"], "/Volumes/Archive/dl/old.mkv");
+        assert_eq!(
+            (&a["copy"]["connected"], &a["copy"]["in_client"]),
+            (&json!(true), &json!(true))
+        );
+        let b = &v["files"][1];
+        assert_eq!(
+            (&b["copy"]["proved"], &b["copy"]["connected"]),
+            (&json!(false), &json!(false))
+        );
+        assert_eq!(b["copy"]["torrent"], "other.mkv");
+        // The cover is far smaller than the rest, and nothing is known about it.
+        assert_eq!(
+            (&v["files"][2]["small"], &v["files"][2]["copy"]),
+            (&json!(true), &Value::Null)
+        );
+        assert_eq!((&v["same"], &v["release"]), (&Value::Null, &json!([])));
+
+        // The client stops having finished `old.mkv`: it is no copy any more.
+        let report = json!({
+            "volumes": [{"mount": "/Volumes/Archive", "name": "Archive", "connected": true}],
+            "torrents": [{"hash": held[0], "mount": "/Volumes/Archive", "path": "/Volumes/Archive/dl/old.mkv",
+                          "complete": false, "unfinished": [0], "missing": []},
+                         {"hash": hash, "mount": "/Volumes/Archive", "path": "/Volumes/Archive/dl/New",
+                          "complete": false, "unfinished": [0, 1, 2], "missing": [0, 1, 2]}],
+        });
+        call(&app, "POST", "/api/catalog/scan", Some(report)).await;
+        let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert_eq!(v["files"][0]["copy"], Value::Null);
+        // `other.mkv`'s torrent left the client: its copy was there when last seen.
+        assert_eq!(v["files"][1]["copy"]["in_client"], false);
+        // And the torrent itself has been seen in the client by now.
+        assert_eq!(v["same"]["path"], "/Volumes/Archive/dl/New");
+        assert_eq!(
+            (&v["same"]["in_client"], &v["same"]["complete"]),
+            (&json!(true), &json!(false))
+        );
+
+        // Nothing kept for torrent 2, and no tracker to ask.
+        let (st, _) = call(&app, "POST", "/api/torrents/2/check", Some(json!({}))).await;
+        assert_ne!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sends_a_checked_torrent_with_files_left_out() {
+        let (fake, client) = transmission::testing::start().await;
+        let files: [(&[&str], u64); 4] = [
+            (&["a.mkv"], 100),
+            (&[".pad", "1"], 28),
+            (&["b.mkv"], 100),
+            (&["c.nfo"], 5),
+        ];
+        let (app, _state, _dir, file, hash) = checked_app(&files, Some(client)).await;
+        let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        // Padding is not a file to choose.
+        assert_eq!(v["files"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            v["transmission"],
+            json!({ "on": true, "has": null, "room": { "folder": "/dl", "free_bytes": 5000 } })
+        );
+        assert_eq!(fake.methods(), ["torrent-get", "session-get", "free-space"]);
+
+        let send = |skip: Value, hash: &str| {
+            let body = json!({ "hash": hash, "skip": skip });
+            let app = app.clone();
+            async move { call(&app, "POST", "/api/torrents/1/send", Some(body)).await }
+        };
+        let (st, v) = send(json!([0]), &hash).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            v,
+            json!({ "name": "Added", "duplicate": false, "files": 2, "skipped": 1 })
+        );
+        let sent = fake.calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(sent["method"], "torrent-add");
+        // The padding after a file left out is left out with it.
+        assert_eq!(sent["arguments"]["files-unwanted"], json!([0, 1]));
+        assert_eq!(sent["arguments"]["metainfo"], transmission::base64(&file));
+
+        // What can't be sent, and reaches the client never.
+        let before = fake.calls.lock().unwrap().len();
+        for (skip, hash, status) in [
+            (json!([1]), hash.as_str(), StatusCode::BAD_REQUEST),
+            (json!([9]), hash.as_str(), StatusCode::BAD_REQUEST),
+            (json!([0, 2, 3]), hash.as_str(), StatusCode::BAD_REQUEST),
+            (
+                json!([]),
+                "0000000000000000000000000000000000000000",
+                StatusCode::NOT_FOUND,
+            ),
+            (json!([]), "../../x", StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(send(skip.clone(), hash).await.0, status, "{skip} {hash}");
+        }
+        let body = json!({ "hash": hash });
+        let (st, _) = call(&app, "POST", "/api/torrents/2/send", Some(body)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(fake.calls.lock().unwrap().len(), before);
+
+        // The client has it already: it says so, and so does the next check.
+        fake.has.lock().unwrap().push(hash.clone());
+        let (_, v) = send(json!([]), &hash).await;
+        assert_eq!(v["duplicate"], true);
+        let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert_eq!(v["transmission"]["has"]["doing"], "seeding");
+        assert_eq!(v["transmission"]["has"]["folder"], "/dl");
+
+        // The kept file, for the browser to save.
+        let req = Request::get("/api/torrents/1/file")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let named = resp.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(named.contains("Sample%201.torrent"), "{named}");
+        assert_eq!(
+            &resp.into_body().collect().await.unwrap().to_bytes()[..],
+            &file[..]
+        );
+        let (st, _) = call(&app, "GET", "/api/torrents/2/file", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn says_so_when_the_client_is_not_there() {
+        let files: [(&[&str], u64); 1] = [(&["a.mkv"], 100)];
+        let away = transmission::testing::nowhere().await;
+        let (app, _state, _dir, _, hash) = checked_app(&files, Some(away)).await;
+        // The check still answers, from the catalog alone.
+        let (st, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["transmission"]["on"], true);
+        let why = v["transmission"]["error"].as_str().unwrap();
+        assert!(why.starts_with("Transmission isn't answering"), "{why}");
+        let body = json!({ "hash": hash });
+        let (st, v) = call(&app, "POST", "/api/torrents/1/send", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Transmission isn't answering")
+        );
+
+        // And with no address set, sending is not on offer.
+        let (app, _state, _dir, _, hash) = checked_app(&files, None).await;
+        let body = json!({ "hash": hash });
+        let (st, v) = call(&app, "POST", "/api/torrents/1/send", Some(body)).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().starts_with("Transmission"));
+    }
+
+    #[tokio::test]
+    async fn a_check_asks_the_tracker_once() {
+        let t = FakeTracker::start().await;
+        let app = router(t.state.clone());
+        let (st, v) = call(&app, "POST", "/api/torrents/2/check", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            (&v["name"], &v["kept"]),
+            (&json!("Sample 2"), &json!(false))
+        );
+        assert_eq!(t.seen(), ["details:2", "gate:2", "file:2"]);
+        // The file was kept: checking again asks the tracker nothing.
+        let (_, v) = call(&app, "POST", "/api/torrents/2/check", Some(json!({}))).await;
+        assert_eq!(v["kept"], true);
+        assert_eq!(t.seen().len(), 3);
+        // A file bbt can't read can't be checked; the plain download still passes it on.
+        let (st, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        // Only a JSON body starts a check: a form on some web page can't.
+        let req = Request::post("/api/torrents/2/check")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
     async fn post_torrent(app: &Router, content_type: &str, body: Vec<u8>) -> (StatusCode, Value) {
         let req = Request::post("/api/catalog/torrents")
             .header("content-type", content_type)
@@ -2083,7 +2538,10 @@ mod tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     #[tokio::test]
@@ -2101,7 +2559,10 @@ mod tests {
         let hash = v["hash"].as_str().unwrap().to_string();
         let (_, v) = post_torrent(&app, TORRENT_TYPE, file.clone()).await;
         assert_eq!(v["new"], false);
-        assert_eq!(std::fs::read(dir.path().join(format!("torrents/{hash}.torrent"))).unwrap(), file);
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("torrents/{hash}.torrent"))).unwrap(),
+            file
+        );
         let (_, v) = call(&app, "GET", "/api/catalog/known", None).await;
         assert_eq!(v["hashes"], json!([hash]));
 
@@ -2113,7 +2574,10 @@ mod tests {
         });
         let (st, v) = call(&app, "POST", "/api/catalog/scan", Some(report)).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!((v["torrents"].as_u64(), v["linked"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(
+            (v["torrents"].as_u64(), v["linked"].as_u64()),
+            (Some(1), Some(1))
+        );
 
         let (_, v) = call(&app, "GET", "/api/catalog", None).await;
         assert!(v["scanned_at"].as_i64().is_some());
@@ -2128,7 +2592,13 @@ mod tests {
         let one = rows.iter().find(|t| t["id"] == 1).unwrap();
         assert_eq!(one["disk"][0]["drive"], "Archive");
         assert_eq!(one["disk"][0]["path"], "/Volumes/Archive/Sample 1");
-        assert!(rows.iter().find(|t| t["id"] == 2).unwrap().get("disk").is_none());
+        assert!(
+            rows.iter()
+                .find(|t| t["id"] == 2)
+                .unwrap()
+                .get("disk")
+                .is_none()
+        );
     }
 
     #[tokio::test]

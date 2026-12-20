@@ -1,0 +1,464 @@
+//! The torrent client's remote control (Transmission's RPC). bbt uses it to hand over
+//! a torrent with some of its files left out, which a watch folder can't do, and to
+//! ask whether the client has a torrent and how much room is left where it saves.
+
+use reqwest::header::{CONTENT_TYPE, HOST};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Sent back by the client on the first call, and wanted on every call after.
+const SESSION: &str = "X-Transmission-Session-Id";
+
+/// Where the client answers, from `TRANSMISSION_RPC_URL`, and who to say bbt is,
+/// from `TRANSMISSION_RPC_USERNAME` and `TRANSMISSION_RPC_PASSWORD`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub url: String,
+    pub login: Option<(String, String)>,
+}
+
+impl Settings {
+    /// `None` when the address is not set, or set to `off`.
+    pub fn from_env() -> Option<Self> {
+        let var = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+        let url = var("TRANSMISSION_RPC_URL")?.trim().to_string();
+        if url.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        let login = var("TRANSMISSION_RPC_USERNAME")
+            .map(|user| (user, var("TRANSMISSION_RPC_PASSWORD").unwrap_or_default()));
+        Some(Self { url, login })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Transmission isn't answering. Is it open, with remote access turned on?")]
+    Unreachable,
+    #[error("Transmission said no: {0}.")]
+    Refused(String),
+    #[error("Transmission sent an answer bbt can't read.")]
+    Unreadable,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What the client did with a torrent handed to it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Added {
+    pub name: String,
+    /// It had the torrent already, and changed nothing.
+    pub duplicate: bool,
+}
+
+/// A torrent the client has.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Has {
+    pub name: String,
+    pub folder: String,
+    /// What it is doing with it, in a word or two.
+    pub doing: &'static str,
+    /// How much of what it was asked for it has, 0 to 100.
+    pub percent: u32,
+    pub added_at: Option<i64>,
+}
+
+/// The folder new torrents are saved in, and the room left there.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Room {
+    pub folder: String,
+    pub free_bytes: u64,
+}
+
+pub struct Transmission {
+    url: reqwest::Url,
+    /// The host name to give, when it is not the one in the address.
+    host: Option<String>,
+    login: Option<(String, String)>,
+    http: reqwest::Client,
+    session: Mutex<Option<String>>,
+}
+
+/// The client turns away a request that names a host it doesn't know, unless that
+/// host is an address or `localhost`. From inside a container, `host.docker.internal`
+/// is this computer: bbt connects there and gives the name the client expects.
+fn host_for(url: &reqwest::Url) -> Option<String> {
+    (url.host_str() == Some("host.docker.internal"))
+        .then(|| format!("localhost:{}", url.port_or_known_default().unwrap_or(80)))
+}
+
+pub(crate) fn base64(data: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                ABC[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// The client's number for what a torrent is doing.
+fn doing(status: u64) -> &'static str {
+    match status {
+        0 => "paused",
+        1 | 2 => "checking its files",
+        3 => "waiting to download",
+        4 => "downloading",
+        5 => "waiting to seed",
+        6 => "seeding",
+        _ => "there",
+    }
+}
+
+impl Transmission {
+    pub fn new(settings: &Settings) -> anyhow::Result<Self> {
+        let url = reqwest::Url::parse(&settings.url)?;
+        Ok(Self {
+            host: host_for(&url),
+            url,
+            login: settings.login.clone(),
+            // It is on this computer or beside it: no proxy, and no long waits.
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(20))
+                .build()?,
+            session: Mutex::new(None),
+        })
+    }
+
+    /// The client named in the environment, if one is.
+    pub fn from_env() -> Option<Self> {
+        let settings = Settings::from_env()?;
+        match Self::new(&settings) {
+            Ok(client) => Some(client),
+            Err(e) => {
+                eprintln!("TRANSMISSION_RPC_URL is not an address bbt can use: {e}");
+                None
+            }
+        }
+    }
+
+    async fn call(&self, method: &str, arguments: Value) -> Result<Value> {
+        let body = serde_json::to_vec(&json!({ "method": method, "arguments": arguments }))
+            .map_err(|_| Error::Unreadable)?;
+        // The first call of a session is turned away with the session's id.
+        for _ in 0..2 {
+            let mut request = self
+                .http
+                .post(self.url.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.clone());
+            if let Some(host) = &self.host {
+                request = request.header(HOST, host);
+            }
+            if let Some((user, password)) = &self.login {
+                request = request.basic_auth(user, Some(password));
+            }
+            let session = self.session.lock().expect("session lock").clone();
+            if let Some(id) = session {
+                request = request.header(SESSION, id);
+            }
+            let response = request.send().await.map_err(|_| Error::Unreachable)?;
+            let status = response.status().as_u16();
+            if status == 409 {
+                let id = response
+                    .headers()
+                    .get(SESSION)
+                    .and_then(|v| v.to_str().ok());
+                *self.session.lock().expect("session lock") = id.map(str::to_string);
+                continue;
+            }
+            match status {
+                200..=299 => {}
+                401 => {
+                    return Err(Error::Refused(
+                        "it wants a user name and password (TRANSMISSION_RPC_USERNAME and \
+                         TRANSMISSION_RPC_PASSWORD in .env)"
+                            .into(),
+                    ));
+                }
+                403 => {
+                    return Err(Error::Refused(
+                        "bbt's address is not among those its remote access allows".into(),
+                    ));
+                }
+                other => return Err(Error::Refused(format!("it answered {other}"))),
+            }
+            let bytes = response.bytes().await.map_err(|_| Error::Unreachable)?;
+            let mut answer: Value =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Unreadable)?;
+            return match answer["result"].as_str() {
+                Some("success") => Ok(answer["arguments"].take()),
+                Some(why) => Err(Error::Refused(why.to_string())),
+                None => Err(Error::Unreadable),
+            };
+        }
+        Err(Error::Unreadable)
+    }
+
+    /// Hand over a .torrent file, with the files at `unwanted` (their places in the
+    /// torrent) left out. Whether it starts at once is the client's own setting.
+    pub async fn add(&self, torrent: &[u8], unwanted: &[u32]) -> Result<Added> {
+        let mut arguments = json!({ "metainfo": base64(torrent) });
+        if !unwanted.is_empty() {
+            arguments["files-unwanted"] = json!(unwanted);
+        }
+        let answer = self.call("torrent-add", arguments).await?;
+        let (torrent, duplicate) = match (&answer["torrent-added"], &answer["torrent-duplicate"]) {
+            (added, _) if added.is_object() => (added, false),
+            (_, had) if had.is_object() => (had, true),
+            _ => return Err(Error::Unreadable),
+        };
+        Ok(Added {
+            name: torrent["name"].as_str().unwrap_or_default().to_string(),
+            duplicate,
+        })
+    }
+
+    /// The torrent with this info-hash, if the client has it.
+    pub async fn find(&self, hash: &str) -> Result<Option<Has>> {
+        let fields = ["name", "downloadDir", "status", "percentDone", "addedDate"];
+        let arguments = json!({ "ids": [hash], "fields": fields });
+        let answer = self.call("torrent-get", arguments).await?;
+        let Some(t) = answer["torrents"]
+            .as_array()
+            .ok_or(Error::Unreadable)?
+            .first()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Has {
+            name: t["name"].as_str().unwrap_or_default().to_string(),
+            folder: t["downloadDir"].as_str().unwrap_or_default().to_string(),
+            doing: doing(t["status"].as_u64().unwrap_or(u64::MAX)),
+            percent: (t["percentDone"].as_f64().unwrap_or(0.0) * 100.0).clamp(0.0, 100.0) as u32,
+            added_at: t["addedDate"].as_i64().filter(|at| *at > 0),
+        }))
+    }
+
+    /// Where new torrents are saved, and the room left there.
+    pub async fn room(&self) -> Result<Room> {
+        let session = self
+            .call("session-get", json!({ "fields": ["download-dir"] }))
+            .await?;
+        let folder = session["download-dir"].as_str().ok_or(Error::Unreadable)?;
+        let space = self.call("free-space", json!({ "path": folder })).await?;
+        Ok(Room {
+            folder: folder.to_string(),
+            free_bytes: space["size-bytes"].as_u64().ok_or(Error::Unreadable)?,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! A stand-in for the client, answering on a port of this computer.
+
+    use super::*;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    pub struct Fake {
+        /// Every call it took, as sent.
+        pub calls: Mutex<Vec<Value>>,
+        /// Info-hashes it says it already has.
+        pub has: Mutex<Vec<String>>,
+        /// Turn every call away, as a client asking for a password would.
+        pub locked: std::sync::atomic::AtomicBool,
+    }
+
+    impl Fake {
+        pub fn methods(&self) -> Vec<String> {
+            let calls = self.calls.lock().unwrap();
+            let name = |c: &Value| c["method"].as_str().unwrap_or_default().to_string();
+            calls.iter().map(name).collect()
+        }
+    }
+
+    async fn answer(fake: Arc<Fake>, headers: HeaderMap, body: String) -> axum::response::Response {
+        if headers.get(SESSION).and_then(|v| v.to_str().ok()) != Some("s1") {
+            return (StatusCode::CONFLICT, [(SESSION, "s1")]).into_response();
+        }
+        if fake.locked.load(std::sync::atomic::Ordering::Relaxed) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let call: Value = serde_json::from_str(&body).unwrap();
+        fake.calls.lock().unwrap().push(call.clone());
+        let has = fake.has.lock().unwrap().clone();
+        let arguments = match call["method"].as_str().unwrap() {
+            "torrent-add" => {
+                // The stand-in reads no torrents: having any, it has this one too.
+                let key = if has.is_empty() {
+                    "torrent-added"
+                } else {
+                    "torrent-duplicate"
+                };
+                json!({ key: { "id": 1, "name": "Added" } })
+            }
+            "torrent-get" => {
+                let asked = call["arguments"]["ids"][0].as_str().unwrap_or_default();
+                let found = has.iter().any(|h| h == asked);
+                let torrent = json!({ "name": "Kept", "downloadDir": "/dl", "status": 6,
+                    "percentDone": 0.5, "addedDate": 77 });
+                json!({ "torrents": if found { vec![torrent] } else { vec![] } })
+            }
+            "session-get" => json!({ "download-dir": "/dl" }),
+            "free-space" => json!({ "path": "/dl", "size-bytes": 5000 }),
+            _ => {
+                return axum::Json(json!({ "result": "method name not recognized" }))
+                    .into_response();
+            }
+        };
+        axum::Json(json!({ "result": "success", "arguments": arguments })).into_response()
+    }
+
+    /// Start the stand-in and a client that talks to it.
+    pub async fn start() -> (Arc<Fake>, Transmission) {
+        let fake = Arc::new(Fake::default());
+        let served = fake.clone();
+        let app = axum::Router::new().route(
+            "/transmission/rpc",
+            post(move |headers: HeaderMap, body: String| answer(served.clone(), headers, body)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/transmission/rpc", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Transmission::new(&Settings { url, login: None }).unwrap();
+        (fake, client)
+    }
+
+    /// A client whose address nothing answers at.
+    pub async fn nowhere() -> Transmission {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/transmission/rpc", listener.local_addr().unwrap());
+        drop(listener);
+        Transmission::new(&Settings { url, login: None }).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_a_file_for_the_client() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xfb, 0xff, 0xfe]), "+//+");
+    }
+
+    #[test]
+    fn gives_the_name_the_client_expects_from_a_container() {
+        let host = |url: &str| host_for(&reqwest::Url::parse(url).unwrap());
+        assert_eq!(
+            host("http://host.docker.internal:9091/transmission/rpc").as_deref(),
+            Some("localhost:9091")
+        );
+        assert_eq!(
+            host("http://host.docker.internal/rpc").as_deref(),
+            Some("localhost:80")
+        );
+        assert_eq!(host("http://localhost:9091/transmission/rpc"), None);
+        assert_eq!(host("http://192.168.1.5:9091/transmission/rpc"), None);
+    }
+
+    #[tokio::test]
+    async fn hands_over_a_torrent_with_files_left_out() {
+        let (fake, client) = testing::start().await;
+        let added = client.add(b"foo", &[1, 4]).await.unwrap();
+        assert_eq!((added.name.as_str(), added.duplicate), ("Added", false));
+        // The first try was turned away with the session's id; the second carried it.
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["arguments"]["metainfo"], "Zm9v");
+        assert_eq!(calls[0]["arguments"]["files-unwanted"], json!([1, 4]));
+        // Every file wanted: the list is left out, and the session's id is kept.
+        client.add(b"foo", &[]).await.unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(calls[1]["arguments"].get("files-unwanted").is_none());
+        assert!(calls[1]["arguments"].get("paused").is_none());
+    }
+
+    #[tokio::test]
+    async fn asks_what_the_client_has_and_how_much_room() {
+        let (fake, client) = testing::start().await;
+        assert_eq!(client.find("aa").await.unwrap(), None);
+        fake.has.lock().unwrap().push("aa".into());
+        let has = client.find("aa").await.unwrap().unwrap();
+        assert_eq!((has.name.as_str(), has.folder.as_str()), ("Kept", "/dl"));
+        assert_eq!(
+            (has.doing, has.percent, has.added_at),
+            ("seeding", 50, Some(77))
+        );
+        let room = client.room().await.unwrap();
+        assert_eq!((room.folder.as_str(), room.free_bytes), ("/dl", 5000));
+    }
+
+    #[tokio::test]
+    async fn says_why_a_call_failed() {
+        let (fake, client) = testing::start().await;
+        let unknown = client.call("no-such-method", json!({})).await;
+        assert!(matches!(unknown, Err(Error::Refused(why)) if why.contains("not recognized")));
+        fake.locked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let locked = client.room().await.unwrap_err();
+        assert!(
+            locked.to_string().contains("user name and password"),
+            "{locked}"
+        );
+        let nowhere = testing::nowhere().await.room().await.unwrap_err();
+        assert!(matches!(nowhere, Error::Unreachable));
+        assert!(
+            nowhere
+                .to_string()
+                .starts_with("Transmission isn't answering")
+        );
+    }
+
+    #[tokio::test]
+    async fn names_the_host_it_was_told_to() {
+        use axum::http::HeaderMap;
+        // A client that says back which host it was asked for.
+        let echo = |headers: HeaderMap| async move {
+            let host = headers[HOST].to_str().unwrap().to_string();
+            axum::Json(json!({ "result": "success", "arguments": { "host": host } }))
+        };
+        let app = axum::Router::new().route("/rpc", axum::routing::post(echo));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{at}/rpc");
+        let mut client = Transmission::new(&Settings { url, login: None }).unwrap();
+        let plain = client.call("x", json!({})).await.unwrap();
+        assert_eq!(plain["host"], at.to_string());
+        client.host = Some("localhost:9091".into());
+        let named = client.call("x", json!({})).await.unwrap();
+        assert_eq!(named["host"], "localhost:9091");
+    }
+
+    #[test]
+    fn reads_its_settings() {
+        // Only the parts that don't touch the environment: the address must parse.
+        let bad = Settings {
+            url: "not an address".into(),
+            login: None,
+        };
+        assert!(Transmission::new(&bad).is_err());
+    }
+}

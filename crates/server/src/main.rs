@@ -108,7 +108,11 @@ async fn serve_cmd(args: &[String]) -> Result<()> {
         }
     }
     let cfg = Config::from_env()?;
-    let state = AppState::new(&cfg.db_path.clone(), Some(cfg))?;
+    let transmission = bbt_server::transmission::Transmission::from_env();
+    if transmission.is_none() {
+        println!("TRANSMISSION_RPC_URL is not set: downloads are saved as .torrent files");
+    }
+    let state = AppState::with_client(&cfg.db_path.clone(), Some(cfg), transmission)?;
     tokio::spawn(bbt_server::refresh::run(state.clone()));
     let app = api::router(state);
     if let Some(ip) = host {

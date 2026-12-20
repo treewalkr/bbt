@@ -7,6 +7,9 @@ services:
     env_file: .env
     environment:
       BBT_DB: /data/bbt.db
+      # Transmission on this computer, as a container reaches it. Another address, or
+      # "off", goes in .env.
+      TRANSMISSION_RPC_URL: ${TRANSMISSION_RPC_URL:-http://host.docker.internal:9091/transmission/rpc}
     ports:
       # Loopback only: reachable from this machine, not from the network.
       - "127.0.0.1:24781:24781"
