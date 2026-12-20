@@ -68,7 +68,7 @@ In the lists, a tag such as **On Archive** marks a torrent you have, and **Same 
 
 **Download** gets the torrent's `.torrent` file and compares it with the catalog before anything reaches Transmission. With nothing in common it goes straight on, as before. When you already have part of it, bbt stops and asks, in the details beside the list:
 
-- **Identical**: a file whose checksums match one in a torrent you have. **Same size**: only the size matches, which is nearly always the same file but is not proved. For each you choose **Skip** or **Download**; bbt suggests Skip, and nothing is sent until you press **Send to Transmission**.
+- **Identical**: a file whose checksums match one in a torrent you have. **Same size**: only the size matches, which is nearly always the same file but is not proved. For each you choose **Skip** or **Download**, or **Use my copy** where that is possible (see below); nothing is sent until you press **Send to Transmission**.
 - Files that are new to you can be ticked off one by one, and the smaller extras all at once.
 - The same release from another upload, or the very torrent already in Transmission, is named too.
 - The footer says how much it downloads and how that sits against the free room in Transmission's download folder.
@@ -80,6 +80,27 @@ bbt keeps the `.torrent` file it checked, so **Not now** costs nothing: checking
 Leaving files out needs Transmission's remote access (Transmission › Settings › Remote), which bbt reaches at `TRANSMISSION_RPC_URL`. With Docker, `compose.yaml` points it at Transmission on the same computer, and bbt gives the host name `localhost`, which Transmission accepts without further setup. Run without Docker, set `TRANSMISSION_RPC_URL=http://localhost:9091/transmission/rpc` in `.env`. If Transmission asks for a login, add `TRANSMISSION_RPC_USERNAME` and `TRANSMISSION_RPC_PASSWORD`. Whether a torrent starts at once stays Transmission's own setting.
 
 When Transmission isn't answering, or the address is `off`, bbt saves the `.torrent` file through the browser instead, for Transmission's watch folder. That way every file downloads, so the check still shows what you have but can't leave anything out.
+
+### Use my copy
+
+**Use my copy** seeds the new torrent from the file you already have: nothing is downloaded, and no second copy is made. bbt gives your file a second name, in the new torrent's folder, that shares the same space on disk (an APFS clone). The space is given up only when both names are gone, and if either is ever written to, the two part ways quietly, so Transmission can check the file, and even overwrite it, without touching the copy you had.
+
+The server can't reach your disks, so this is done by a helper that runs beside Transmission:
+
+    cargo run --release -p bbt-server -- agent
+
+It scans once, as `scan` does, then stays and waits for work from bbt (`--server` and `--client-dir` as for `scan`). It asks bbt; nothing new listens on your Mac. Before it touches anything it looks the file up in Transmission's own records, takes it only if Transmission has finished it, and never replaces a file that is already there.
+
+The option shows when the copy is in a torrent Transmission still has, the last scan found it, it sits on the drive Transmission downloads to, and that drive is APFS. A copy on an external exFAT or NTFS drive can only be skipped or downloaded again. bbt suggests Use my copy for an Identical file. For a Same size file you can choose it yourself: it is the way to find out.
+
+What happens when you send:
+
+1. Transmission gets the torrent paused, and bbt asks it where each file goes.
+2. The helper puts your copy there. Padding after the file is filled in with zeros, so the file's last piece checks out too.
+3. Transmission checks the files. A file with no padding after it can lack the piece it shares with the next file; Transmission downloads that one piece.
+4. If your Transmission starts torrents as they are added, bbt starts this one once every copy has checked out. A Same size copy that turns out to be another file leaves the torrent paused, so nothing you didn't ask for is downloaded; remove it in Transmission with its data, which only removes the second name.
+
+If a copy can't be put in place, the torrent stays paused in Transmission and bbt says which file and why. On the Disks page, a file put in place this way is not counted as held twice.
 
 ## Sync limits
 

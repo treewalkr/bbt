@@ -88,7 +88,7 @@ async function api(method, path, body) {
 // Server and tracker errors in plain words: no URLs or library text on screen.
 function plainError(raw) {
   const m = String(raw ?? "");
-  if (/^Transmission\b/.test(m)) return m; // bbt's own words about the torrent client
+  if (/^(Transmission|bbt)\b/.test(m)) return m; // bbt's own words about the torrent client and its helper
   if (/timed out|timeout/i.test(m)) return "The tracker didn't answer in time. Try again in a minute.";
   if (/error sending request|connection|connect error|dns|refused|unreachable/i.test(m)) return "Can't reach the tracker. Check the connection, then try again.";
   if (/not logged in|login failed/i.test(m)) return "Couldn't log in to the tracker. Check the username and password in .env.";
@@ -298,6 +298,7 @@ function diskTag(it) {
 function ckTag(it) {
   const c = CK.get(it.id);
   if (!c) return "";
+  if (c.phase === "told") return `<button type="button" class="tag state ck-wait" style="--state:var(--watch)">Your copy was not used</button>`;
   return c.data ? `<button type="button" class="tag state ck-wait" style="--state:var(--new)">Waiting for your choice</button>` : `<span class="tag state" style="--state:var(--watch)">Checking…</span>`;
 }
 function tags(it) {
@@ -638,7 +639,7 @@ function renderDrawer() {
   <div class="shotwrap">${shots}</div>
   <div class="rate-row"><div class="rate" role="group" aria-label="Your rating">${[5, 4, 3, 2, 1].map(n => `<button data-rate="${n}" class="${it.rating >= n ? "on" : ""}" aria-pressed="${it.rating === n}" aria-label="${n} star${n === 1 ? "" : "s"}">★</button>`).join("")}</div><span class="note">${it.rating ? `${it.rating} of 5. ${touch() ? "Tap" : "Click"} it again to clear.` : touch() ? "Not rated." : `Not rated. Press ${keyOf("rate")} then 1–5.`}</span></div>
   <div class="states" role="group" aria-label="Sort into">${[["", {label:"New", c:"var(--new)"}], ...Object.entries(MARKS)].map(([k, m]) => `<button data-set="${k}" style="--c:${m.c}" aria-pressed="${(it.mark ?? "") === k}"><kbd>${keyOf(k || "unmark")}</kbd>${m.label}</button>`).join("")}</div>
-  <div class="acts"><button class="primary" data-act="download" ${busy || ck?.data ? "disabled" : ""}>${ck?.data ? "Waiting for your choice" : busy ? "Checking…" : "Download"}</button>${siteUrl(it) ? `<a href="${siteUrl(it)}" target="_blank" rel="noreferrer">Open on the tracker</a>` : ""}</div>
+  <div class="acts"><button class="primary" data-act="download" ${busy || ck?.data ? "disabled" : ""}>${ck?.phase === "told" ? "Sent to Transmission" : ck?.data ? "Waiting for your choice" : busy ? "Checking…" : "Download"}</button>${siteUrl(it) ? `<a href="${siteUrl(it)}" target="_blank" rel="noreferrer">Open on the tracker</a>` : ""}</div>
   <p class="note">Download gets the .torrent, checks it against what you have, hands it to Transmission and marks the torrent Downloaded. bbt asks first when you already have part of it.</p>`);
   if (ckKey && $("#ckBox " + ckKey)) $("#ckBox " + ckKey).focus();
   else if (hadFocus) $("#drawerIn h4").focus();
@@ -840,29 +841,43 @@ async function download(id) {
    Download gets the .torrent and asks bbt what it has in common with the torrents on your
    disks. With nothing in common it goes straight to Transmission. Otherwise it waits in the
    details, beside the list, until you have chosen which files to leave out. */
-const CK = new Map(); // torrent id -> {} while checking, then {phase:"review"|"sending", data, choice:Map(file idx -> "get"|"skip"), showAll, error}
+const CK = new Map(); // torrent id -> {} while checking, then {phase:"review"|"sending"|"told", data, choice:Map(file idx -> "get"|"skip"|"use"), showAll, error, told}
 const CK_SHOW = 5;
 const CK_ICON = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.4v.1"/></svg>`;
 const ckBase = p => p.split("/").pop();
 // Leaving files out needs Transmission's remote control; a watch folder takes all or nothing.
 const ckCanPick = d => d.transmission.on && !d.transmission.error;
 const ckAsks = d => !!(d.transmission.has || d.same || d.release.length || d.files.some(f => f.copy));
-// What bbt would do: leave out a file you have, unless its torrent has left Transmission and
-// nothing has looked at the copy since.
-const ckSuggest = f => f.copy?.in_client ? "skip" : "get";
+// "Use my copy" puts the file you have in place for Transmission, as a second name for the
+// same space on disk. It needs the copy on the drive Transmission saves to, and bbt's helper
+// running beside Transmission to do it.
+const ckUsable = (d, f) => ckCanPick(d) && !!f.copy?.usable;
+const ckCanUse = (d, f) => ckUsable(d, f) && !!d.agent?.on;
+// What bbt would do: seed from a copy that is proved to be the same file; else leave out a
+// file you have, unless its torrent has left Transmission and nothing has looked at the copy since.
+const ckSuggest = (d, f) => f.copy?.proved && ckCanUse(d, f) ? "use" : f.copy?.in_client ? "skip" : "get";
+const listAnd = a => a.length > 1 ? `${a.slice(0, -1).join(", ")} and ${a.at(-1)}` : a[0] ?? "";
+// The covers and notes go the way of the main files: left out when every one of those is,
+// wanted when any is downloaded or taken from your copy. Until you choose for them yourself.
+function ckFollow(c) {
+  const files = c.data.files, main = files.filter(f => !f.small);
+  if (c.smallOwn || !main.length) return;
+  const out = main.every(f => c.choice.get(f.idx) === "skip");
+  for (const f of files) if (f.small) c.choice.set(f.idx, out ? "skip" : "get");
+}
 function ckStart(id, d) {
-  const choice = new Map(d.files.map(f => [f.idx, ckSuggest(f)]));
-  // Every main file left out: the covers and notes go with them.
-  if (d.files.some(f => !f.small) && d.files.every(f => f.small || choice.get(f.idx) === "skip")) for (const f of d.files) choice.set(f.idx, "skip");
-  CK.set(id, {phase:"review", data:d, choice, showAll:false, error:""});
+  const c = {phase:"review", data:d, choice:new Map(d.files.map(f => [f.idx, ckSuggest(d, f)])), showAll:false, error:"", smallOwn:false};
+  ckFollow(c);
+  CK.set(id, c);
 }
 // Small files are counted apart, so "3 files" means the files the check lists.
 function ckTally(c) {
-  const t = {get:0, getBytes:0, skip:0, small:0, smallBytes:0, bytes:0};
+  const t = {get:0, getBytes:0, skip:0, use:0, useBytes:0, small:0, smallBytes:0, bytes:0};
   for (const f of c.data.files) {
-    const get = c.choice.get(f.idx) === "get";
+    const pick = c.choice.get(f.idx), get = pick === "get";
     if (get) t.bytes += f.size_bytes;
-    if (f.small) { if (get) { t.small++; t.smallBytes += f.size_bytes; } }
+    if (pick === "use") { t.use++; t.useBytes += f.size_bytes; }
+    else if (f.small) { if (get) { t.small++; t.smallBytes += f.size_bytes; } }
     else if (get) { t.get++; t.getBytes += f.size_bytes; }
     else t.skip++;
   }
@@ -871,16 +886,18 @@ function ckTally(c) {
 const ckGetText = t => t.get ? `${plural(t.get, "file")}, ${fmtBytes(t.getBytes)}${t.small ? ` and ${plural(t.small, "smaller one")}` : ""}` : `${plural(t.small, "smaller file")}, ${fmtBytes(t.smallBytes)}`;
 function ckFileHTML(id, f, c) {
   const pick = c.choice.get(f.idx), m = f.copy;
-  const then = pick === "skip" ? (m.in_client ? "Not downloaded." : "Not downloaded. Nothing has looked at your copy since its torrent left Transmission.") : `Downloads it again: ${fmtBytes(f.size_bytes)} more.`;
+  const opts = [...(ckCanUse(c.data, f) ? [["use", "Use my copy"]] : []), ["skip", "Skip"], ["get", "Download"]];
+  const then = pick === "use" ? (m.proved ? "Transmission checks your copy and seeds from it. No download, and no second copy on disk." : "Transmission checks your copy. If it turns out to be another file, the torrent stays paused and nothing is downloaded.") : pick === "skip" ? (m.in_client ? "Not downloaded." : "Not downloaded. Nothing has looked at your copy since its torrent left Transmission.") : `Downloads it again: ${fmtBytes(f.size_bytes)} more.`;
   return `<li class="ck-file">
     <span class="f">${esc(ckBase(f.path))}</span><span class="s">${fmtBytes(f.size_bytes)}</span>
     <div class="ck-match"><span class="tag state" style="--state:${m.proved ? "var(--got)" : "var(--watch)"}" title="${m.proved ? "The two torrents' checksums agree: the same file, byte for byte." : "Exactly the same size. The checksums can't be compared, so it is not proved."}">${m.proved ? "Identical" : "Same size"}</span><b>${esc(diskWhere(m))}</b><span class="p t">${esc(m.path)}</span>${m.in_client ? "" : "<span>Its torrent is no longer in Transmission.</span>"}${m.more ? `<span>And ${m.more === 1 ? "1 more copy" : `${m.more} more copies`}.</span>` : ""}</div>
-    ${ckCanPick(c.data) ? `<div class="ck-choice" role="radiogroup" aria-label="${esc(ckBase(f.path))}">${[["skip", "Skip"], ["get", "Download"]].map(([o, label]) => `<label><input type="radio" name="ck${id}-${f.idx}" value="${o}" data-ckfile="${f.idx}" ${pick === o ? "checked" : ""}><span>${label}</span></label>`).join("")}</div>
+    ${ckCanPick(c.data) ? `<div class="ck-choice" role="radiogroup" aria-label="${esc(ckBase(f.path))}">${opts.map(([o, label]) => `<label><input type="radio" name="ck${id}-${f.idx}" value="${o}" data-ckfile="${f.idx}" ${pick === o ? "checked" : ""}><span>${label}</span></label>`).join("")}</div>
     <p class="ck-then">${then}</p>` : ""}</li>`;
 }
 function checkHTML(it) {
   const c = CK.get(it.id);
   if (!c?.data) return "";
+  if (c.phase === "told") return ckToldHTML(c);
   const d = c.data, tx = d.transmission, can = ckCanPick(d), seen = d.same;
   // Asked just now, Transmission's word stands; else the last scan's.
   if (tx.has || (!can && seen?.in_client)) {
@@ -892,17 +909,20 @@ function checkHTML(it) {
   const bytes = list => list.reduce((n, f) => n + f.size_bytes, 0), mainN = owned.length + fresh.length, haveAll = owned.length === mainN;
   const head = owned.length ? (haveAll ? `You already have ${mainN === 1 ? "this file" : `all ${mainN} of these files`}` : `You already have ${owned.length} of these ${mainN} files`)
     : d.release.length ? "You have this release from another upload" : "You had this torrent before";
-  const sets = can && owned.length > 1 ? `<div class="sets">Set all to <button class="linkbtn" data-ckset="suggest">bbt's suggestion</button><button class="linkbtn" data-ckset="skip">skip</button><button class="linkbtn" data-ckset="get">download</button></div>` : "";
+  const usable = owned.filter(f => ckUsable(d, f)), helper = !!d.agent?.on;
+  const sets = can && owned.length > 1 ? `<div class="sets">Set all to <button class="linkbtn" data-ckset="suggest">bbt's suggestion</button>${helper && usable.length ? `<button class="linkbtn" data-ckset="use">use my copy</button>` : ""}<button class="linkbtn" data-ckset="skip">skip</button><button class="linkbtn" data-ckset="get">download</button></div>` : "";
   const shown = c.showAll ? fresh : fresh.slice(0, CK_SHOW);
-  const t = ckTally(c), nothing = !t.bytes, sending = c.phase === "sending";
+  const t = ckTally(c), nothing = !t.bytes && !t.use, sending = c.phase === "sending";
+  const will = [t.use ? `use your copy of <b>${plural(t.use, "file")}, ${fmtBytes(t.useBytes)}</b>` : "", t.bytes ? `download <b>${ckGetText(t)}</b>` : "", t.skip ? `skip <b>${t.skip}</b>` : ""].filter(Boolean);
   const room = tx.room, over = room && t.bytes > room.free_bytes;
   const all = bytes(d.files);
   const foot = can ? `
       ${c.error ? `<p class="ck-err" role="alert">${CK_ICON}<span>${esc(c.error)} Nothing was sent, and your choices are kept. <button class="linkbtn" data-ck="save">Save the .torrent file instead</button> (that way every file downloads).</span></p>` : ""}
-      <p class="ck-sum">${nothing ? (haveAll ? "Nothing to download: you have it all." : "Nothing is chosen to download.") : `Transmission will download <b>${ckGetText(t)}</b>${t.skip ? ` and skip <b>${t.skip}</b>` : ""}.`}</p>
-      ${nothing || !room ? "" : `<p class="ck-space${over ? " over" : ""}">${over ? `That is ${fmtBytes(t.bytes - room.free_bytes)} more than the ${fmtBytes(room.free_bytes)} free in ` : `Takes ${fmtBytes(t.bytes)} of the ${fmtBytes(room.free_bytes)} free in `}<span class="p">${esc(room.folder)}</span>.</p>`}
+      <p class="ck-sum">${nothing ? (haveAll ? "Nothing to download: you have it all." : "Nothing is chosen to download.") : `Transmission will ${listAnd(will)}.${t.bytes ? "" : " Nothing is downloaded, and it takes no more room on disk."}`}</p>
+      ${!t.bytes || !room ? "" : `<p class="ck-space${over ? " over" : ""}">${over ? `That is ${fmtBytes(t.bytes - room.free_bytes)} more than the ${fmtBytes(room.free_bytes)} free in ` : `Takes ${fmtBytes(t.bytes)} of the ${fmtBytes(room.free_bytes)} free in `}<span class="p">${esc(room.folder)}</span>.</p>`}
       <div class="acts">${nothing ? `<button class="primary" data-ck="keep">Mark Downloaded, send nothing</button>` : `<button class="primary" data-ck="send" ${sending ? "disabled" : ""}>${sending ? "Sending…" : c.error ? "Try again" : "Send to Transmission"}</button>`}<button data-ck="cancel">Not now</button></div>
-      ${t.skip && !nothing ? `<p class="hint">A skipped file can still leave a few MB on disk where it shares a piece with a file you download.</p>` : ""}`
+      ${t.skip && !nothing ? `<p class="hint">A skipped file can still leave a few MB on disk where it shares a piece with a file you download.</p>` : ""}
+      ${usable.length && !helper ? `<p class="hint">bbt could seed ${usable.length === 1 ? "the file you have" : `${usable.length} of the files you have`} from your copy, with no download and no second copy on disk. That needs its helper running on the Mac that has Transmission, started in bbt's folder with <code>cargo run --release -p bbt-server -- agent</code>. <button class="linkbtn" data-ck="again">Check again</button></p>` : ""}`
     : `
       <p class="ck-warn" role="status">${CK_ICON}<span>${tx.on ? esc(tx.error) : "bbt has no address for Transmission (TRANSMISSION_RPC_URL in .env)."} Without it bbt can't leave files out. <button class="linkbtn" data-ck="again">Check again</button></span></p>
       <p class="ck-sum">Saving the .torrent file downloads <b>every file, ${fmtBytes(all)}</b>.</p>
@@ -922,6 +942,22 @@ function checkHTML(it) {
     <div class="ck-foot">${foot}
       <p class="hint">${d.scanned_at ? `Compared with what the scan found ${fmtAgo(d.scanned_at)}.` : "No scan has looked at your disks yet, so bbt only knows what Transmission says."}</p>
     </div></section>`;
+}
+// Sent, but a copy could not be put in place. The torrent now sits in Transmission waiting
+// for you, so this stays, and the torrent stays in its list, until you have seen it.
+function ckToldHTML(c) {
+  const r = c.told, n = r.failed.length;
+  return `<section class="check" aria-label="Download check"><div class="ck-head">${CK_ICON}<h5 tabindex="-1">Sent to Transmission, but bbt couldn't use your copy of ${n === 1 ? "a file" : `${n} files`}</h5><p>The torrent is in Transmission, paused. Nothing has been downloaded.</p></div>
+    <div class="ck-group"><ul class="ck-files">${r.failed.map(f => `<li class="ck-file"><span class="f">${esc(ckBase(f.path))}</span><p class="ck-then t">Not used: ${esc(f.error.replace(/\.$/, ""))}.</p></li>`).join("")}</ul></div>
+    <div class="ck-foot"><p class="ck-sum">Starting the torrent in Transmission downloads ${n === 1 ? "this file" : "these files"}. To try your copy again, remove the torrent there, then download it here once more.</p>
+      ${r.reused ? `<p class="hint">Your copy of ${plural(r.reused, "other file")} is in place, and Transmission is checking it.</p>` : ""}
+      <div class="acts"><button class="primary" data-ck="seen">Mark Downloaded</button></div></div></section>`;
+}
+// What became of a torrent sent with files taken from your copy.
+function ckSentText(t, r) {
+  if (!r.reused) return `Sent to Transmission: ${ckGetText(t)}${t.skip ? `, ${t.skip} skipped` : ""}.`;
+  const rest = [t.bytes ? `will download ${ckGetText(t)}` : "", t.skip ? `skips ${t.skip}` : ""].filter(Boolean);
+  return `Sent to Transmission. It is checking your copy of ${plural(r.reused, "file")}${rest.length ? `, and ${listAnd(rest)}` : ""}.`;
 }
 // The control that has focus inside the check, to find again after a redraw.
 function ckFocusKey() {
@@ -979,12 +1015,21 @@ async function ckDone(id, said) {
 async function ckSend(id) {
   const c = CK.get(id);
   if (c?.phase !== "review") return;
-  const skip = c.data.files.filter(f => c.choice.get(f.idx) !== "get").map(f => f.idx), t = ckTally(c);
+  const picked = k => c.data.files.filter(f => c.choice.get(f.idx) === k).map(f => f.idx), t = ckTally(c);
+  const reuse = picked("use"), skip = c.data.files.filter(f => !["get", "use"].includes(c.choice.get(f.idx))).map(f => f.idx);
   c.phase = "sending"; c.error = ""; S.downloading.add(id); ckRedraw(); dlButtons(id);
   try {
-    const r = await api("POST", `/api/torrents/${id}/send`, {hash: c.data.hash, skip});
-    CK.delete(id); S.downloading.delete(id); ckChanged(id);
-    await ckDone(id, r.duplicate ? "Transmission already has this torrent. Nothing changed." : `Sent to Transmission: ${ckGetText(t)}${t.skip ? `, ${t.skip} skipped` : ""}.`);
+    const r = await api("POST", `/api/torrents/${id}/send`, {hash: c.data.hash, skip, reuse});
+    S.downloading.delete(id);
+    if (r.failed?.length) {
+      // It is in Transmission all the same, but marking it now would take it off the screen
+      // along with what went wrong: it is marked when you have read that.
+      c.phase = "told"; c.told = r; ckChanged(id);
+      if (S.drawer === id) $("#ckBox .check h5")?.focus({preventScroll: true});
+      return toast("Sent to Transmission, paused. bbt couldn't use your copy.", false);
+    }
+    CK.delete(id); ckChanged(id);
+    await ckDone(id, r.duplicate ? "Transmission already has this torrent. Nothing changed." : ckSentText(t, r));
   } catch (e) {
     c.phase = "review"; c.error = e.message; S.downloading.delete(id);
     S.drawer === id ? ckRedraw() : toast(`Not sent. ${e.message}`, false);
@@ -1017,11 +1062,18 @@ function ckClick(e) {
   else if (v.ck === "keep") ckKeep(id);
   else if (v.ck === "cancel") ckCancel(id);
   else if (v.ck === "close") ckCancel(id, true);
+  else if (v.ck === "seen") { CK.delete(id); ckChanged(id); ckDone(id, "Marked Downloaded. The torrent is paused in Transmission."); }
   else if (v.ck === "save") ckSave(id);
   else if (v.ck === "again") { CK.delete(id); download(id); }
   else if (v.ck === "more") { c.showAll = !c.showAll; ckRedraw(); }
-  else if (v.ckset) { for (const f of files) if (f.copy) c.choice.set(f.idx, v.ckset === "suggest" ? ckSuggest(f) : v.ckset); ckRedraw(); }
-  else if (v.cknew) { for (const f of files) if (!f.copy && !f.small) c.choice.set(f.idx, v.cknew === "all" ? "get" : "skip"); ckRedraw(); }
+  else if (v.ckset) {
+    for (const f of files) {
+      const to = v.ckset === "suggest" ? ckSuggest(c.data, f) : v.ckset;
+      if (f.copy && (to !== "use" || ckCanUse(c.data, f))) c.choice.set(f.idx, to);
+    }
+    ckFollow(c); ckRedraw();
+  }
+  else if (v.cknew) { for (const f of files) if (!f.copy && !f.small) c.choice.set(f.idx, v.cknew === "all" ? "get" : "skip"); ckFollow(c); ckRedraw(); }
   return true;
 }
 function ckPick(e) {
@@ -1029,9 +1081,9 @@ function ckPick(e) {
   if (c?.phase !== "review") return;
   if (v.ckfile) c.choice.set(+v.ckfile, el.value);
   else if (v.ckpick) c.choice.set(+v.ckpick, el.checked ? "get" : "skip");
-  else if ("cksmall" in v) { for (const f of c.data.files) if (f.small) c.choice.set(f.idx, el.checked ? "get" : "skip"); }
+  else if ("cksmall" in v) { c.smallOwn = true; for (const f of c.data.files) if (f.small) c.choice.set(f.idx, el.checked ? "get" : "skip"); }
   else return;
-  ckRedraw();
+  ckFollow(c); ckRedraw();
 }
 
 /* ===== screenshot viewer ===== */
@@ -2824,9 +2876,9 @@ function dkTwice(d) {
   if (!t.group_count) return `<section class="sp-card"><h4>Held twice</h4><p class="hint">No big file is held by more than one torrent.</p></section>`;
   return `<section class="sp-card"><h4>Held twice</h4>
     <p><b>${plural(t.group_count, "big file")}</b> ${t.group_count === 1 ? "is" : "are"} held by more than one torrent. Keeping one copy of each would free <b>${fmtBytes(t.extra_bytes)}</b>.</p>
-    <p class="hint">${t.proved_bytes ? `${fmtBytes(t.proved_bytes)} of that is certain: the torrents' own checksums agree. For the rest only` : "Only"} the size matches, which is rarely chance for a file this big. Files you deselected are not counted. bbt only shows these for now; it removes nothing.</p>
+    <p class="hint">${t.proved_bytes ? `${fmtBytes(t.proved_bytes)} of that is certain: the torrents' own checksums agree. For the rest only` : "Only"} the size matches, which is rarely chance for a file this big. Files you deselected are not counted, nor is a file that "Use my copy" put in place, which shares its room with your copy. bbt only shows these for now; it removes nothing.</p>
     ${t.groups.map(g => `<details class="dk-dup"><summary><b>${fmtBytes(g.size_bytes)} × ${g.files.length}</b><span class="tag${g.proved ? " state" : ""}"${g.proved ? ' style="--state:var(--got)"' : ""}>${g.proved ? "Identical" : "Same size"}</span><span class="dk-name">${esc(g.files[0].path.split("/").pop())}</span></summary>
-      <ul>${g.files.map(f => `<li><span class="dk-name">${esc(f.path)}</span><span>${esc(dkVol(f.volume_id)?.name ?? "")}</span></li>`).join("")}</ul></details>`).join("")}
+      <ul>${g.files.map(f => `<li><span class="dk-name">${esc(f.path)}</span><span>${esc(dkVol(f.volume_id)?.name ?? "")}${f.shared ? `<i title="Put in place by Use my copy: a second name for another of these files, taking no room of its own."> · shares its room</i>` : ""}</span></li>`).join("")}</ul></details>`).join("")}
     ${t.group_count > t.groups.length ? `<p class="hint">and ${t.group_count - t.groups.length} smaller ones</p>` : ""}</section>`;
 }
 function dkRows() {
@@ -2845,7 +2897,8 @@ function dkFind(d) {
     <div id="dkList">${dkRows()}</div></section>`;
 }
 const DK_HOWTO = `<p>bbt can't see your disks from where it runs. On the Mac that has Transmission, in bbt's folder, run:</p><pre>cargo run --release -p bbt-server -- scan</pre>
-  <p class="hint">It reads Transmission's own records and looks for each torrent's files. It changes nothing on any disk, and asks the tracker nothing. Run it again when drives or torrents change; add <code>--dry-run</code> to see what it would send.</p>`;
+  <p class="hint">It reads Transmission's own records and looks for each torrent's files. It changes nothing on any disk, and asks the tracker nothing. Run it again when drives or torrents change; add <code>--dry-run</code> to see what it would send.</p>
+  <p class="hint">With <code>agent</code> in place of <code>scan</code> it scans and then stays, so that a download can use a file you already have: see "Use my copy" in the download check.</p>`;
 function renderDiskPage() {
   const d = DK.data; if (!d) return;
   $("#dkWhen").textContent = d.scanned_at ? `Disks looked at ${fmtAgo(d.scanned_at)}` : "";
