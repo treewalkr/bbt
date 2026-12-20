@@ -2321,6 +2321,33 @@ const peek = on => document.body.classList.toggle("peek", on);
 addEventListener("keydown", e => { if (e.key === "Alt") peek(true); });
 addEventListener("keyup", e => { if (e.key === "Alt") peek(false); });
 addEventListener("blur", () => peek(false));
+// Away for a while: blur posters and titles, and cover anything shown on purpose.
+// Nothing unblurs on return, so whoever touches the mouse next doesn't see them.
+const awayMin = () => Math.max(0, +(localStorage.getItem("bbt_away_min") ?? 0) || 0);
+let lastActive = Date.now(), awayT;
+function goAway() {
+  clearTimeout(awayT); awayT = null;
+  peek(false); setBlur(true); setHideTitles(true);
+  if (viewerOpen()) revealShots(false);
+  if (SW.open && SW.revealed) { SW.revealed = false; renderSwMedia(); }
+  if (IR.open) { IR.revealed = false; irRender(); }
+}
+function armAway() {
+  clearTimeout(awayT); awayT = null;
+  const ms = awayMin() * 60e3;
+  if (!ms) return;
+  // Fires when the quiet time is up, counted from the last thing done, not from when it was set.
+  awayT = setTimeout(() => Date.now() - lastActive >= ms ? goAway() : armAway(), Math.max(0, lastActive + ms - Date.now()));
+}
+function active() {
+  const ms = awayMin() * 60e3;
+  if (ms && Date.now() - lastActive >= ms) goAway(); // a timer held back in a background tab
+  lastActive = Date.now();
+  if (ms && !awayT) armAway();
+}
+for (const ev of ["pointermove", "pointerdown", "keydown", "wheel", "touchstart", "scroll"])
+  addEventListener(ev, active, {capture: true, passive: true});
+document.addEventListener("visibilitychange", () => { if (!document.hidden) active(); });
 function setGrid(on) {
   S.grid = on; keep("bbt_grid", on ? "1" : "0");
   $("#vGrid").ariaPressed = String(on); $("#vList").ariaPressed = String(!on);
@@ -2486,6 +2513,7 @@ $("#sKeys").onchange = e => { S.keys = e.target.checked; localStorage.setItem("b
 $("#sBlur").onchange = e => localStorage.setItem("bbt_blur", e.target.checked ? "1" : "0");
 $("#sBuffer").onchange = e => localStorage.setItem("bbt_sw_buffer", e.target.value);
 $("#sHide").onchange = e => localStorage.setItem("bbt_hide_titles", e.target.checked ? "1" : "0");
+$("#sAway").onchange = e => { localStorage.setItem("bbt_away_min", e.target.value); lastActive = Date.now(); armAway(); };
 document.addEventListener("keydown", e => {
   if (capturing) return; // the key editor takes this one
   const k = e.key;
@@ -2637,6 +2665,8 @@ $("#help").addEventListener("close", () => { stopCapture(); kbMsg("Click a key t
   $("#sBlur").checked = localStorage.getItem("bbt_blur") !== "0";
   setHideTitles(localStorage.getItem("bbt_hide_titles") === "1");
   $("#sHide").checked = localStorage.getItem("bbt_hide_titles") === "1";
+  $("#sAway").value = $(`#sAway option[value="${awayMin()}"]`) ? String(awayMin()) : "0";
+  armAway();
   $("#from").max = dayKey(nowSec());
   await loadModels();
   const sort = localStorage.getItem("bbt_sort"), range = localStorage.getItem("bbt_range");
