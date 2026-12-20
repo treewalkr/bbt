@@ -28,9 +28,10 @@
     <div id="syncText">Not synced yet</div>
     <div class="prog" hidden id="syncProg"><i></i></div>
     <div id="refreshText" class="refresh" hidden></div>
-    <div style="display:flex;gap:6px">
-      <button id="syncBtn" style="flex:1">Sync now</button>
+    <div class="syncrow">
+      <button id="syncBtn">Sync now</button>
       <button id="spBtn" aria-label="Sync page" title="Sync page: background work, older uploads, activity"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="16" r="3"/><path d="M18 14.5V16l1 1"/></svg></button>
+      <button id="dkBtn" aria-label="Disks" title="Disks: where your torrents are"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 14h18M16.5 16.6h.5"/></svg></button>
       <button id="nowBtn" aria-label="What bbt is doing now" aria-expanded="false" aria-controls="now"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></button>
       <button id="setBtn" aria-label="Settings" title="Settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
     </div>
@@ -312,6 +313,12 @@
 <dialog id="syncPage" class="wide sp" aria-labelledby="spTitle">
   <div class="sp-top"><h3 id="spTitle">Sync</h3><div class="sp-acts" id="spActs"></div></div>
   <div id="spBody"><p class="hint">Loading…</p></div>
+  <form method="dialog" class="foot"><button>Done</button></form>
+</dialog>
+
+<dialog id="diskPage" class="wide sp" aria-labelledby="dkTitle">
+  <div class="sp-top"><h3 id="dkTitle">Disks</h3><span class="hint" id="dkWhen"></span></div>
+  <div id="dkBody"><p class="hint">Loading…</p></div>
   <form method="dialog" class="foot"><button>Done</button></form>
 </dialog>
 

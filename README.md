@@ -45,6 +45,42 @@ The same release is often uploaded twice under different titles. bbt reads the r
 Details also show the torrent's sorting history: every mark change, newest first.
 When New is empty, **All caught up** shows a calendar of the last 12 weeks: each square is a day, darker the more torrents you sorted, with your current day streak.
 
+## Disks
+
+bbt can keep a catalog of the torrents you have: which drive each is on, in which folder, and whether its files are really there. It cannot look at your disks itself (in Docker it sees none), so a second command does the looking, on the Mac that runs Transmission:
+
+```
+cargo run --release -p bbt-server -- scan
+```
+
+`scan` reads Transmission's own records (Transmission need not be running) and checks that each torrent's files are where Transmission says, at their full size. The records also say, file by file, what Transmission has finished downloading and checking, so bbt knows an unfinished file from a whole one even on a drive that is unplugged. It writes nothing to any disk and asks the tracker nothing. It then tells bbt, at `http://localhost:24781` unless `--server` says otherwise. `--dry-run` prints what it found and sends nothing; `--client-dir` names Transmission's folder if it is not in the usual place. Run it again whenever torrents or drives change.
+
+What bbt keeps:
+
+- a copy of every `.torrent` file, in `torrents/` next to the database, including the ones you download through bbt. Transmission deletes its copy when you remove a torrent; bbt's stays, with the torrent's last known place.
+- each drive by where it is mounted (`/Volumes/Name`), with its format and free room. A drive that is unplugged during a scan keeps what bbt last knew about it.
+
+The **Disks** page (the drive button in the sidebar) lists the drives, lets you search every torrent for where it is, and shows big files held by more than one torrent. **Identical** means the torrents' own checksums agree; **Same size** means only the size matches. Files you deselected in Transmission are never counted, and neither are files Transmission has not finished: a file still downloading is not a copy you have.
+
+In the lists, a tag such as **On Archive** marks a torrent you have, and **Same release on Archive** one whose release you have from another upload; details give the folder. bbt ties a catalog entry to a torrent in its lists for sure when you downloaded it through bbt, and otherwise by its name, by when you marked it Downloaded, or by its release code, always with a matching size.
+
+## Download check
+
+**Download** gets the torrent's `.torrent` file and compares it with the catalog before anything reaches Transmission. With nothing in common it goes straight on, as before. When you already have part of it, bbt stops and asks, in the details beside the list:
+
+- **Identical**: a file whose checksums match one in a torrent you have. **Same size**: only the size matches, which is nearly always the same file but is not proved. For each you choose **Skip** or **Download**; bbt suggests Skip, and nothing is sent until you press **Send to Transmission**.
+- Files that are new to you can be ticked off one by one, and the smaller extras all at once.
+- The same release from another upload, or the very torrent already in Transmission, is named too.
+- The footer says how much it downloads and how that sits against the free room in Transmission's download folder.
+
+A copy counts only if the last scan saw it: you chose the file, Transmission had finished it, and it was not missing. Run `scan` again after big changes. A copy whose torrent has since left Transmission is shown, but bbt suggests downloading, because nothing has looked at that copy since.
+
+bbt keeps the `.torrent` file it checked, so **Not now** costs nothing: checking again asks the tracker nothing.
+
+Leaving files out needs Transmission's remote access (Transmission › Settings › Remote), which bbt reaches at `TRANSMISSION_RPC_URL`. With Docker, `compose.yaml` points it at Transmission on the same computer, and bbt gives the host name `localhost`, which Transmission accepts without further setup. Run without Docker, set `TRANSMISSION_RPC_URL=http://localhost:9091/transmission/rpc` in `.env`. If Transmission asks for a login, add `TRANSMISSION_RPC_USERNAME` and `TRANSMISSION_RPC_PASSWORD`. Whether a torrent starts at once stays Transmission's own setting.
+
+When Transmission isn't answering, or the address is `off`, bbt saves the `.torrent` file through the browser instead, for Transmission's watch folder. That way every file downloads, so the check still shows what you have but can't leave anything out.
+
 ## Sync limits
 
 Sync never crawls the archive. Each run:

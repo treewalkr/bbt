@@ -88,6 +88,7 @@ async function api(method, path, body) {
 // Server and tracker errors in plain words: no URLs or library text on screen.
 function plainError(raw) {
   const m = String(raw ?? "");
+  if (/^Transmission\b/.test(m)) return m; // bbt's own words about the torrent client
   if (/timed out|timeout/i.test(m)) return "The tracker didn't answer in time. Try again in a minute.";
   if (/error sending request|connection|connect error|dns|refused|unreachable/i.test(m)) return "Can't reach the tracker. Check the connection, then try again.";
   if (/not logged in|login failed/i.test(m)) return "Couldn't log in to the tracker. Check the username and password in .env.";
@@ -120,13 +121,14 @@ addEventListener("pagehide", perfFlush);
 if (window.PerformanceObserver) new PerformanceObserver(list => {
   for (const e of list.getEntries()) {
     const at = e.name.startsWith(location.origin) ? e.name.slice(location.origin.length) : "";
-    const dl = at.match(/^\/api\/torrents\/(\d+)\/download$/);
+    const dl = at.match(/^\/api\/torrents\/(\d+)\/(?:check|download)$/);
     if (dl) clickSeen.get(+dl[1])?.(e);
     else if (at.startsWith("/img?") && e.duration >= SLOW_IMG_MS) perfSend({type:"image", ms:wholeMs(e.duration), queued_ms:e.requestStart ? wholeMs(e.requestStart - e.startTime) : undefined});
   }
 }).observe({type:"resource"});
 // One Download click, counted from the click: the request leaving the browser, the answer
-// starting, the file saved. A time the browser can't tell is left out.
+// starting, and the torrent sent, saved, or held back for a choice. A time the browser can't
+// tell is left out.
 async function clickTimed(id, t0, seen, entry) {
   const e = await Promise.race([entry, new Promise(r => setTimeout(r, 3000))]);
   if (clickSeen.get(id) === seen.got) clickSeen.delete(id);
@@ -281,9 +283,26 @@ function otherTag(it) {
   const tip = it.others.map(o => `${o.title} (${o.mark ? MARKS[o.mark].label : "New"})`).join("\n");
   return `<span class="tag ${o.mark ? "state" : ""}" ${o.mark ? `style="--state:${MARKS[o.mark].c}"` : ""} title="${esc(tip)}">${label}</span>`;
 }
+// A copy in the catalog: of this torrent, or of another upload of its release.
+const DK_STATE = {found:"files found", partial:"some files missing", missing:"files not found", unchecked:"not looked for yet"};
+const diskState = c => !c.complete && c.state !== "found" ? "unfinished" : DK_STATE[c.state];
+const diskWhere = c => `${c.drive ?? "Unknown drive"}${c.connected || !c.drive ? "" : " (not connected)"}`;
+const diskLine = c => `${c.exact ? "This torrent" : "Another upload"}: ${c.path ?? c.name}\n${diskWhere(c)}, ${diskState(c)}`;
+function diskTag(it) {
+  if (!it.disk?.length) return "";
+  const c = it.disk.find(c => c.exact) ?? it.disk[0], where = c.drive ?? "disk";
+  const label = !c.exact ? `Same release on ${where}` : c.state === "found" ? `On ${where}` : !c.complete ? `Unfinished on ${where}` : c.state === "unchecked" ? `On ${where}` : c.state === "missing" ? `Missing from ${where}` : `Partly on ${where}`;
+  return `<span class="tag state" style="--state:var(--got)" title="${esc(it.disk.map(diskLine).join("\n\n"))}">${esc(label)}</span>`;
+}
+// A download that is being checked, or that waits for you to choose its files.
+function ckTag(it) {
+  const c = CK.get(it.id);
+  if (!c) return "";
+  return c.data ? `<button type="button" class="tag state ck-wait" style="--state:var(--new)">Waiting for your choice</button>` : `<span class="tag state" style="--state:var(--watch)">Checking…</span>`;
+}
 function tags(it) {
   const mark = mixedView() && it.mark ? `<span class="tag state" style="--state:${MARKS[it.mark].c}">${MARKS[it.mark].label}</span>` : "";
-  return `${ratioTags(it)}${catsOn() ? `<span class="tag">${esc(CATS[it.category] ?? `Category ${it.category}`)}</span>` : ""}${it.sticky ? '<span class="tag sticky">Sticky</span>' : ""}${it.free ? `<span class="tag free">${/^\d+%$/.test(it.free) && it.free !== "100%" ? `Free ${esc(it.free)}` : "Free"}</span>` : ""}${it.multiplier ? `<span class="tag free">${esc(it.multiplier)} up</span>` : ""}${mark}${otherTag(it)}${it.rating ? `<span class="stars" title="Your rating: ${it.rating} of 5">★${it.rating}</span>` : ""}<span>${esc(it.uploader ?? "")}</span>`;
+  return `${ratioTags(it)}${catsOn() ? `<span class="tag">${esc(CATS[it.category] ?? `Category ${it.category}`)}</span>` : ""}${it.sticky ? '<span class="tag sticky">Sticky</span>' : ""}${it.free ? `<span class="tag free">${/^\d+%$/.test(it.free) && it.free !== "100%" ? `Free ${esc(it.free)}` : "Free"}</span>` : ""}${it.multiplier ? `<span class="tag free">${esc(it.multiplier)} up</span>` : ""}${mark}${ckTag(it)}${otherTag(it)}${diskTag(it)}${it.rating ? `<span class="stars" title="Your rating: ${it.rating} of 5">★${it.rating}</span>` : ""}<span>${esc(it.uploader ?? "")}</span>`;
 }
 const stateOf = it => it.mark ?? "new";
 const stateAttr = it => ({viewed:"viewed", view_later:"watch", download_later:"get", downloaded:"got", new:"new"})[stateOf(it)];
@@ -312,7 +331,7 @@ function ratioTags(it) {
   if (S.view !== "ratio") return "";
   const busy = S.downloading.has(it.id);
   return `<span class="tag swarm${staleCls(it)}"${staleTip(it)} title="Leechers / seeders">${it.leechers} leech · ${it.seeders} seed${trendHTML(it)}</span>`
-    + `<button type="button" class="dl" data-dl="${it.id}" ${busy ? "disabled" : ""}>${busy ? "Downloading…" : "Download"}</button>`;
+    + `<button type="button" class="dl" data-dl="${it.id}" ${busy ? "disabled" : ""}>${busy ? "Working…" : "Download"}</button>`;
 }
 // Counts older than this are dimmed: background refreshing keeps New and Top newer.
 const STALE_S = 5 * 3600;
@@ -602,6 +621,7 @@ function renderDrawer() {
   const it = S.items.find(i => i.id === S.drawer);
   if (!it) return closeDrawer();
   const hadFocus = $("#drawer").contains(document.activeElement); // re-rendering would drop it
+  const ckKey = ckFocusKey(), ck = CK.get(it.id), busy = S.downloading.has(it.id);
   const d = detailsCache.get(it.id);
   const shots = !d ? shotsNote(it.id)
     : d.error ? `<p class="err" title="${esc(d.error)}">Couldn't get screenshots${/disabled/.test(d.error) ? " because tracker access is off (check .env)." : /not in the database/.test(d.error) ? " because this torrent is no longer in bbt." : `. ${esc(d.error)}`} <button class="linkbtn" data-act="retry">Try again</button></p>`
@@ -610,20 +630,28 @@ function renderDrawer() {
   setHTML($("#drawerIn"), `<header><span>${catsOn() ? esc(CATS[it.category] ?? `Category ${it.category}`) + " " : ""}<span style="color:var(--faint)">#${it.id}</span></span><button class="close" aria-label="Close details" data-act="close"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
   <div class="big">${poster(it)}<div style="display:flex;flex-direction:column;gap:10px"><h4 tabindex="-1">${esc(clean(it.title))}</h4>
   <dl><dt>Uploaded</dt><dd>${fmtWhen(it.uploaded_at)}</dd><dt>By</dt><dd>${esc(it.uploader ?? "Anonymous")}</dd><dt>Size</dt><dd>${fmtSize(it.size_bytes)}, ${it.files} file${it.files === 1 ? "" : "s"}</dd></dl></div></div>
+  <div class="ckbox" id="ckBox">${checkHTML(it)}</div>
   <dl><dt>Seeding</dt><dd>${it.seeders}</dd><dt>Leeching</dt><dd>${it.leechers}</dd><dt>Snatched</dt><dd>${it.snatched}</dd><dt>Free download</dt><dd>${it.free ? esc(it.free) : "No"}</dd><dt>Counts updated</dt><dd>${fmtAgo(it.stats_at)} <button class="linkbtn" data-act="refresh" ${S.refreshing.has(it.id) ? "disabled" : ""}>${S.refreshing.has(it.id) ? "Refreshing…" : "Refresh"}</button></dd></dl>
   ${othersHTML(it)}
+  ${diskHTML(it)}
   ${historyHTML(it)}
   <div class="shotwrap">${shots}</div>
   <div class="rate-row"><div class="rate" role="group" aria-label="Your rating">${[5, 4, 3, 2, 1].map(n => `<button data-rate="${n}" class="${it.rating >= n ? "on" : ""}" aria-pressed="${it.rating === n}" aria-label="${n} star${n === 1 ? "" : "s"}">★</button>`).join("")}</div><span class="note">${it.rating ? `${it.rating} of 5. ${touch() ? "Tap" : "Click"} it again to clear.` : touch() ? "Not rated." : `Not rated. Press ${keyOf("rate")} then 1–5.`}</span></div>
   <div class="states" role="group" aria-label="Sort into">${[["", {label:"New", c:"var(--new)"}], ...Object.entries(MARKS)].map(([k, m]) => `<button data-set="${k}" style="--c:${m.c}" aria-pressed="${(it.mark ?? "") === k}"><kbd>${keyOf(k || "unmark")}</kbd>${m.label}</button>`).join("")}</div>
-  <div class="acts"><button class="primary" data-act="download" ${S.downloading.has(it.id) ? "disabled" : ""}>${S.downloading.has(it.id) ? "Downloading…" : "Download .torrent"}</button>${siteUrl(it) ? `<a href="${siteUrl(it)}" target="_blank" rel="noreferrer">Open on the tracker</a>` : ""}</div>
-  <p class="note">Download fetches a fresh link from tracker and marks the torrent Downloaded.</p>`);
-  if (hadFocus) $("#drawerIn h4").focus();
+  <div class="acts"><button class="primary" data-act="download" ${busy || ck?.data ? "disabled" : ""}>${ck?.data ? "Waiting for your choice" : busy ? "Checking…" : "Download"}</button>${siteUrl(it) ? `<a href="${siteUrl(it)}" target="_blank" rel="noreferrer">Open on the tracker</a>` : ""}</div>
+  <p class="note">Download gets the .torrent, checks it against what you have, hands it to Transmission and marks the torrent Downloaded. bbt asks first when you already have part of it.</p>`);
+  if (ckKey && $("#ckBox " + ckKey)) $("#ckBox " + ckKey).focus();
+  else if (hadFocus) $("#drawerIn h4").focus();
 }
 function othersHTML(it) {
   if (!it.others?.length) return "";
   return `<section class="others"><h5>Other uploads of ${esc(it.release)}</h5><ul>${it.others.map(o => `<li><button class="linkbtn" data-other="${o.id}">${esc(clean(o.title))}</button><span style="color:${o.mark ? MARKS[o.mark].c : "var(--new)"}">${o.mark ? MARKS[o.mark].label : "New"}</span></li>`).join("")}</ul>
   <button class="linkbtn" data-act="allreleases">Show every upload of ${esc(it.release)}</button></section>`;
+}
+// Where the catalog has this torrent, or another upload of its release.
+function diskHTML(it) {
+  if (!it.disk?.length) return "";
+  return `<section class="others dk-copies"><h5>On disk</h5><ul>${it.disk.map(c => `<li><span><b>${esc(diskWhere(c))}</b> · ${c.exact ? "" : "another upload, "}${diskState(c)}</span><span class="dk-name">${esc(c.path ?? c.name)}</span></li>`).join("")}</ul></section>`;
 }
 // Every mark change, from the server's log; loaded once per torrent until marks change.
 const historyCache = new Map();
@@ -744,7 +772,7 @@ function closeDrawer() {
 // The Ratio list's own Download buttons follow the download without redrawing the list.
 function dlButtons(id) {
   const busy = S.downloading.has(id);
-  for (const b of main.querySelectorAll(`[data-dl="${id}"]`)) { b.disabled = busy; b.textContent = busy ? "Downloading…" : "Download"; }
+  for (const b of main.querySelectorAll(`[data-dl="${id}"]`)) { b.disabled = busy; b.textContent = busy ? "Working…" : "Download"; }
 }
 // A download never waits for pictures. The browser opens only six connections to bbt, and
 // pictures still loading can hold every one of them (a list of new posters, a card, the viewer:
@@ -761,31 +789,249 @@ function aheadOfPictures(ask) {
   setTimeout(() => { for (const [img, src] of held) if (!img.hasAttribute("src") && (img.isConnected || imgBusy.has(img))) img.setAttribute("src", src); }, 200);
   return ask();
 }
+// The browser saves a .torrent file answered by bbt, under the name bbt gives it.
+async function saveTorrent(res, id) {
+  if (!res.ok) throw new Error(plainError((await res.json().catch(() => ({}))).error || res.statusText));
+  const star = (res.headers.get("content-disposition") || "").match(/filename\*=UTF-8''([^;]+)/);
+  const name = star ? decodeURIComponent(star[1]) : `tracker-${id}.torrent`;
+  const url = URL.createObjectURL(await res.blob());
+  const a = Object.assign(document.createElement("a"), {href: url, download: name});
+  document.body.append(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+  return name;
+}
 async function download(id) {
   // Each torrent has its own button; the server puts downloads ahead of its other tracker requests.
   if (S.downloading.has(id)) return;
-  const t0 = performance.now(), seen = {};
+  if (CK.get(id)?.data) return ckOpen(id); // already checked: it waits for a choice
+  const t0 = performance.now(), seen = {}, at = [S.focus, S.drawer];
   const entry = new Promise(got => clickSeen.set(id, seen.got = got));
-  S.downloading.add(id); if (S.drawer === id) renderDrawer(); dlButtons(id);
+  CK.set(id, {}); S.downloading.add(id); ckChanged(id); dlButtons(id);
   try {
-    const res = await aheadOfPictures(() => fetch(`/api/torrents/${id}/download`));
+    let d;
+    try { d = await aheadOfPictures(() => api("POST", `/api/torrents/${id}/check`, {})); }
+    catch (e) {
+      if (!/can't read this \.torrent/i.test(e.message)) throw e;
+      // A .torrent bbt can't read can't be checked: it is saved as it is, for the watch folder.
+      const name = await saveTorrent(await aheadOfPictures(() => fetch(`/api/torrents/${id}/download`)), id);
+      CK.delete(id); seen.saved = performance.now(); seen.ok = true;
+      return await ckDone(id, `Saved ${name}. bbt couldn't read it, so it wasn't checked.`);
+    }
     seen.first = performance.now();
-    if (!res.ok) throw new Error(plainError((await res.json().catch(() => ({}))).error || res.statusText));
-    const cd = res.headers.get("content-disposition") || "";
-    const star = cd.match(/filename\*=UTF-8''([^;]+)/);
-    const name = star ? decodeURIComponent(star[1]) : `tracker-${id}.torrent`;
-    const url = URL.createObjectURL(await res.blob());
-    const a = Object.assign(document.createElement("a"), {href: url, download: name});
-    document.body.append(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+    if (ckAsks(d)) {
+      ckStart(id, d); seen.saved = performance.now(); seen.ok = true;
+      // You may have gone on sorting while it was checked: then it waits at its row.
+      return ckOpen(id, S.focus === at[0] && S.drawer === at[1] && !SW.open && !IR.open);
+    }
+    // Nothing in common with what you have: no question.
+    CK.delete(id);
+    const said = await ckDeliver(id, d);
     seen.saved = performance.now(); seen.ok = true;
-    toast(`Saved ${name}`, false);
-    await aheadOfPictures(() => setMark([id], "downloaded")); // the button waits for this too
+    await ckDone(id, said);
   } catch (e) {
+    CK.delete(id);
     toast(`Download failed. ${e.message}`, false);
   } finally {
-    S.downloading.delete(id); if (S.drawer === id) renderDrawer(); dlButtons(id);
+    S.downloading.delete(id); ckChanged(id); dlButtons(id);
     clickTimed(id, t0, seen, entry);
   }
+}
+
+/* ===== the download check =====
+   Download gets the .torrent and asks bbt what it has in common with the torrents on your
+   disks. With nothing in common it goes straight to Transmission. Otherwise it waits in the
+   details, beside the list, until you have chosen which files to leave out. */
+const CK = new Map(); // torrent id -> {} while checking, then {phase:"review"|"sending", data, choice:Map(file idx -> "get"|"skip"), showAll, error}
+const CK_SHOW = 5;
+const CK_ICON = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.4v.1"/></svg>`;
+const ckBase = p => p.split("/").pop();
+// Leaving files out needs Transmission's remote control; a watch folder takes all or nothing.
+const ckCanPick = d => d.transmission.on && !d.transmission.error;
+const ckAsks = d => !!(d.transmission.has || d.same || d.release.length || d.files.some(f => f.copy));
+// What bbt would do: leave out a file you have, unless its torrent has left Transmission and
+// nothing has looked at the copy since.
+const ckSuggest = f => f.copy?.in_client ? "skip" : "get";
+function ckStart(id, d) {
+  const choice = new Map(d.files.map(f => [f.idx, ckSuggest(f)]));
+  // Every main file left out: the covers and notes go with them.
+  if (d.files.some(f => !f.small) && d.files.every(f => f.small || choice.get(f.idx) === "skip")) for (const f of d.files) choice.set(f.idx, "skip");
+  CK.set(id, {phase:"review", data:d, choice, showAll:false, error:""});
+}
+// Small files are counted apart, so "3 files" means the files the check lists.
+function ckTally(c) {
+  const t = {get:0, getBytes:0, skip:0, small:0, smallBytes:0, bytes:0};
+  for (const f of c.data.files) {
+    const get = c.choice.get(f.idx) === "get";
+    if (get) t.bytes += f.size_bytes;
+    if (f.small) { if (get) { t.small++; t.smallBytes += f.size_bytes; } }
+    else if (get) { t.get++; t.getBytes += f.size_bytes; }
+    else t.skip++;
+  }
+  return t;
+}
+const ckGetText = t => t.get ? `${plural(t.get, "file")}, ${fmtBytes(t.getBytes)}${t.small ? ` and ${plural(t.small, "smaller one")}` : ""}` : `${plural(t.small, "smaller file")}, ${fmtBytes(t.smallBytes)}`;
+function ckFileHTML(id, f, c) {
+  const pick = c.choice.get(f.idx), m = f.copy;
+  const then = pick === "skip" ? (m.in_client ? "Not downloaded." : "Not downloaded. Nothing has looked at your copy since its torrent left Transmission.") : `Downloads it again: ${fmtBytes(f.size_bytes)} more.`;
+  return `<li class="ck-file">
+    <span class="f">${esc(ckBase(f.path))}</span><span class="s">${fmtBytes(f.size_bytes)}</span>
+    <div class="ck-match"><span class="tag state" style="--state:${m.proved ? "var(--got)" : "var(--watch)"}" title="${m.proved ? "The two torrents' checksums agree: the same file, byte for byte." : "Exactly the same size. The checksums can't be compared, so it is not proved."}">${m.proved ? "Identical" : "Same size"}</span><b>${esc(diskWhere(m))}</b><span class="p t">${esc(m.path)}</span>${m.in_client ? "" : "<span>Its torrent is no longer in Transmission.</span>"}${m.more ? `<span>And ${m.more === 1 ? "1 more copy" : `${m.more} more copies`}.</span>` : ""}</div>
+    ${ckCanPick(c.data) ? `<div class="ck-choice" role="radiogroup" aria-label="${esc(ckBase(f.path))}">${[["skip", "Skip"], ["get", "Download"]].map(([o, label]) => `<label><input type="radio" name="ck${id}-${f.idx}" value="${o}" data-ckfile="${f.idx}" ${pick === o ? "checked" : ""}><span>${label}</span></label>`).join("")}</div>
+    <p class="ck-then">${then}</p>` : ""}</li>`;
+}
+function checkHTML(it) {
+  const c = CK.get(it.id);
+  if (!c?.data) return "";
+  const d = c.data, tx = d.transmission, can = ckCanPick(d), seen = d.same;
+  // Asked just now, Transmission's word stands; else the last scan's.
+  if (tx.has || (!can && seen?.in_client)) {
+    const where = tx.has ? `${tx.has.added_at ? `Added ${fmtWhen(tx.has.added_at)}, ` : ""}${tx.has.doing}${tx.has.percent < 100 ? ` at ${tx.has.percent}%` : ""}, in <span class="p">${esc(tx.has.folder)}</span>.` : `On ${esc(diskWhere(seen))} at the last scan: <span class="p t">${esc(seen.path ?? seen.name)}</span>.`;
+    return `<section class="check" aria-label="Download check"><div class="ck-head">${CK_ICON}<h5 tabindex="-1">This torrent is already in Transmission</h5><p>${where}</p></div>
+    <div class="ck-foot"><div class="acts">${it.mark === "downloaded" ? `<button class="primary" data-ck="close">Close</button>` : `<button class="primary" data-ck="keep">Mark Downloaded</button><button data-ck="cancel">Not now</button>`}</div><p class="hint">Nothing was sent: Transmission would only say it has it.</p></div></section>`;
+  }
+  const owned = d.files.filter(f => f.copy), fresh = d.files.filter(f => !f.copy && !f.small), small = d.files.filter(f => f.small);
+  const bytes = list => list.reduce((n, f) => n + f.size_bytes, 0), mainN = owned.length + fresh.length, haveAll = owned.length === mainN;
+  const head = owned.length ? (haveAll ? `You already have ${mainN === 1 ? "this file" : `all ${mainN} of these files`}` : `You already have ${owned.length} of these ${mainN} files`)
+    : d.release.length ? "You have this release from another upload" : "You had this torrent before";
+  const sets = can && owned.length > 1 ? `<div class="sets">Set all to <button class="linkbtn" data-ckset="suggest">bbt's suggestion</button><button class="linkbtn" data-ckset="skip">skip</button><button class="linkbtn" data-ckset="get">download</button></div>` : "";
+  const shown = c.showAll ? fresh : fresh.slice(0, CK_SHOW);
+  const t = ckTally(c), nothing = !t.bytes, sending = c.phase === "sending";
+  const room = tx.room, over = room && t.bytes > room.free_bytes;
+  const all = bytes(d.files);
+  const foot = can ? `
+      ${c.error ? `<p class="ck-err" role="alert">${CK_ICON}<span>${esc(c.error)} Nothing was sent, and your choices are kept. <button class="linkbtn" data-ck="save">Save the .torrent file instead</button> (that way every file downloads).</span></p>` : ""}
+      <p class="ck-sum">${nothing ? (haveAll ? "Nothing to download: you have it all." : "Nothing is chosen to download.") : `Transmission will download <b>${ckGetText(t)}</b>${t.skip ? ` and skip <b>${t.skip}</b>` : ""}.`}</p>
+      ${nothing || !room ? "" : `<p class="ck-space${over ? " over" : ""}">${over ? `That is ${fmtBytes(t.bytes - room.free_bytes)} more than the ${fmtBytes(room.free_bytes)} free in ` : `Takes ${fmtBytes(t.bytes)} of the ${fmtBytes(room.free_bytes)} free in `}<span class="p">${esc(room.folder)}</span>.</p>`}
+      <div class="acts">${nothing ? `<button class="primary" data-ck="keep">Mark Downloaded, send nothing</button>` : `<button class="primary" data-ck="send" ${sending ? "disabled" : ""}>${sending ? "Sending…" : c.error ? "Try again" : "Send to Transmission"}</button>`}<button data-ck="cancel">Not now</button></div>
+      ${t.skip && !nothing ? `<p class="hint">A skipped file can still leave a few MB on disk where it shares a piece with a file you download.</p>` : ""}`
+    : `
+      <p class="ck-warn" role="status">${CK_ICON}<span>${tx.on ? esc(tx.error) : "bbt has no address for Transmission (TRANSMISSION_RPC_URL in .env)."} Without it bbt can't leave files out. <button class="linkbtn" data-ck="again">Check again</button></span></p>
+      <p class="ck-sum">Saving the .torrent file downloads <b>every file, ${fmtBytes(all)}</b>.</p>
+      <div class="acts"><button class="primary" data-ck="save">Save the .torrent file</button><button data-ck="cancel">Not now</button></div>
+      ${haveAll ? `<p class="hint"><button class="linkbtn" data-ck="keep">Mark Downloaded, save nothing</button></p>` : ""}`;
+  return `<section class="check" aria-label="Download check">
+    <div class="ck-head">${CK_ICON}<h5 tabindex="-1">${head}</h5><p>Nothing has gone to Transmission yet.${can && owned.length ? ` Choose what it does with ${owned.length === 1 ? "it" : "them"}.` : ""}</p></div>
+    ${seen ? `<div class="ck-group"><p class="ck-then">This torrent was on ${esc(diskWhere(seen))}: <span class="p t">${esc(seen.path ?? seen.name)}</span>. It is no longer in Transmission.</p></div>` : ""}
+    ${owned.length ? `<div class="ck-group"><div class="ck-gh"><h6>You have ${owned.length === 1 ? "this" : "these"}<span>${plural(owned.length, "file")} · ${fmtBytes(bytes(owned))}</span></h6>${sets}</div>
+      <ul class="ck-files">${owned.map(f => ckFileHTML(it.id, f, c)).join("")}</ul></div>` : ""}
+    ${d.release.length ? `<div class="ck-group"><div class="ck-gh"><h6>Other uploads of this release<span>other files</span></h6></div>
+      <ul class="ck-files">${d.release.map(r => `<li class="ck-file"><span class="f">${esc(r.name)}</span><span class="s">${fmtBytes(r.size_bytes)}</span><div class="ck-match"><b>${esc(diskWhere(r))}</b><span>${diskState(r)}</span><span class="p t">${esc(r.path ?? "")}</span></div></li>`).join("")}</ul></div>` : ""}
+    ${fresh.length ? `<div class="ck-group"><div class="ck-gh"><h6>${owned.length ? "New to you" : "In this torrent"}<span>${plural(fresh.length, "file")} · ${fmtBytes(bytes(fresh))}</span></h6>${can && fresh.length > 1 ? `<div class="sets"><button class="linkbtn" data-cknew="all">all</button><button class="linkbtn" data-cknew="none">none</button></div>` : ""}</div>
+      ${shown.map(f => `<label class="ck-new">${can ? `<input type="checkbox" data-ckpick="${f.idx}" ${c.choice.get(f.idx) === "get" ? "checked" : ""}>` : "<i></i>"}<span class="f">${esc(ckBase(f.path))}</span><span class="s">${fmtBytes(f.size_bytes)}</span></label>`).join("")}
+      ${fresh.length > CK_SHOW ? `<p class="ck-more"><button class="linkbtn" data-ck="more">${c.showAll ? "Show fewer" : `Show ${fresh.length - CK_SHOW} more`}</button></p>` : ""}</div>` : ""}
+    ${small.length ? `<div class="ck-group"><label class="ck-new lone">${can ? `<input type="checkbox" data-cksmall ${small.every(f => c.choice.get(f.idx) === "get") ? "checked" : ""}>` : "<i></i>"}<span class="f plain" title="${esc(small.slice(0, 12).map(f => ckBase(f.path)).join("\n"))}${small.length > 12 ? "\n…" : ""}">${plural(small.length, "smaller file")}</span><span class="s">${fmtBytes(bytes(small))}</span></label></div>` : ""}
+    <div class="ck-foot">${foot}
+      <p class="hint">${d.scanned_at ? `Compared with what the scan found ${fmtAgo(d.scanned_at)}.` : "No scan has looked at your disks yet, so bbt only knows what Transmission says."}</p>
+    </div></section>`;
+}
+// The control that has focus inside the check, to find again after a redraw.
+function ckFocusKey() {
+  const a = document.activeElement;
+  if (!a || !$("#ckBox")?.contains(a)) return null;
+  const v = a.dataset;
+  return v.ckfile ? `[name="${a.name}"][value="${a.value}"]` : v.ckpick ? `[data-ckpick="${v.ckpick}"]` : "cksmall" in v ? "[data-cksmall]" : v.ck ? `[data-ck="${v.ck}"]` : v.ckset ? `[data-ckset="${v.ckset}"]` : v.cknew ? `[data-cknew="${v.cknew}"]` : ".check h5";
+}
+// A choice changed: only the check is drawn again, so the rest of the details stay put.
+function ckRedraw() {
+  const it = S.items.find(i => i.id === S.drawer), box = $("#ckBox");
+  if (!it || !box) return;
+  const key = ckFocusKey();
+  box.innerHTML = checkHTML(it);
+  if (key) (box.querySelector(key) ?? box.querySelector(".check h5"))?.focus();
+}
+// A check started, stopped or ended: its row's tag and the details follow.
+function ckChanged(id) {
+  if (main.querySelector(`[data-id="${id}"]`) && S.items.some(i => i.id === id)) patchRows([id]);
+  if (S.drawer === id) renderDrawer();
+}
+function ckOpen(id, take = true) {
+  if (!take || !S.items.some(i => i.id === id)) {
+    ckChanged(id);
+    return toast("bbt found something you already have in a torrent. It waits for your choice.", false);
+  }
+  S.focus = id; ckChanged(id); renderTarget();
+  if (S.drawer !== id) openDrawer(id);
+  $("#drawerIn").scrollTop = 0;
+  // Focus in the check also keeps the sorting keys from landing on this torrent by accident.
+  $("#ckBox .check h5")?.focus({preventScroll: true});
+  $("#announce").textContent = "bbt found something you already have. Nothing has been sent yet.";
+}
+// Hand a checked torrent over with nothing left out. Transmission if bbt can reach it, else
+// the file bbt kept, saved for the watch folder: the same download either way.
+async function ckDeliver(id, d) {
+  let why = "";
+  if (ckCanPick(d)) {
+    try {
+      const r = await api("POST", `/api/torrents/${id}/send`, {hash: d.hash, skip: []});
+      return r.duplicate ? "Transmission already has this torrent. Nothing changed." : d.scanned_at ? "Sent to Transmission. Nothing in it that you already have." : "Sent to Transmission. No scan has looked at your disks yet, so it wasn't compared.";
+    } catch (e) { why = e.message; }
+  } else if (d.transmission.on) why = d.transmission.error;
+  const name = await saveTorrent(await fetch(`/api/torrents/${id}/file`), id);
+  return why ? `${why} Saved ${name} instead.` : `Saved ${name}`;
+}
+// The torrent is on its way, or you have it: mark it Downloaded, then say what happened.
+async function ckDone(id, said) {
+  const it = S.items.find(i => i.id === id), marks = it && it.mark !== "downloaded";
+  if (marks) await aheadOfPictures(() => setMark([id], "downloaded"));
+  // Not in the list on screen any more (you changed lists meanwhile): marked all the same.
+  else if (!it) await api("POST", "/api/marks", {ids: [id], mark: "downloaded"}).then(refreshSummary, () => {});
+  toast(said, !!marks);
+}
+async function ckSend(id) {
+  const c = CK.get(id);
+  if (c?.phase !== "review") return;
+  const skip = c.data.files.filter(f => c.choice.get(f.idx) !== "get").map(f => f.idx), t = ckTally(c);
+  c.phase = "sending"; c.error = ""; S.downloading.add(id); ckRedraw(); dlButtons(id);
+  try {
+    const r = await api("POST", `/api/torrents/${id}/send`, {hash: c.data.hash, skip});
+    CK.delete(id); S.downloading.delete(id); ckChanged(id);
+    await ckDone(id, r.duplicate ? "Transmission already has this torrent. Nothing changed." : `Sent to Transmission: ${ckGetText(t)}${t.skip ? `, ${t.skip} skipped` : ""}.`);
+  } catch (e) {
+    c.phase = "review"; c.error = e.message; S.downloading.delete(id);
+    S.drawer === id ? ckRedraw() : toast(`Not sent. ${e.message}`, false);
+  } finally { dlButtons(id); }
+}
+async function ckSave(id) {
+  const c = CK.get(id);
+  if (!c?.data) return;
+  try {
+    const name = await saveTorrent(await fetch(`/api/torrents/${id}/file`), id);
+    CK.delete(id); ckChanged(id);
+    await ckDone(id, `Saved ${name}. Every file in it downloads.`);
+  } catch (e) { toast(`Couldn't save the file. ${e.message}`, false); }
+}
+async function ckKeep(id) {
+  CK.delete(id); ckChanged(id);
+  await ckDone(id, "Marked Downloaded. Nothing was sent to Transmission.");
+}
+function ckCancel(id, quiet = false) {
+  CK.delete(id); ckChanged(id);
+  if (!quiet) toast("Not sent. bbt kept the .torrent file, so checking again asks the tracker nothing.", false);
+}
+function ckClick(e) {
+  const id = S.drawer, c = CK.get(id);
+  if (!c?.data) return false;
+  const el = e.target.closest("[data-ck],[data-ckset],[data-cknew]");
+  if (!el) return false;
+  const v = el.dataset, files = c.data.files;
+  if (v.ck === "send") ckSend(id);
+  else if (v.ck === "keep") ckKeep(id);
+  else if (v.ck === "cancel") ckCancel(id);
+  else if (v.ck === "close") ckCancel(id, true);
+  else if (v.ck === "save") ckSave(id);
+  else if (v.ck === "again") { CK.delete(id); download(id); }
+  else if (v.ck === "more") { c.showAll = !c.showAll; ckRedraw(); }
+  else if (v.ckset) { for (const f of files) if (f.copy) c.choice.set(f.idx, v.ckset === "suggest" ? ckSuggest(f) : v.ckset); ckRedraw(); }
+  else if (v.cknew) { for (const f of files) if (!f.copy && !f.small) c.choice.set(f.idx, v.cknew === "all" ? "get" : "skip"); ckRedraw(); }
+  return true;
+}
+function ckPick(e) {
+  const c = CK.get(S.drawer), el = e.target, v = el.dataset;
+  if (c?.phase !== "review") return;
+  if (v.ckfile) c.choice.set(+v.ckfile, el.value);
+  else if (v.ckpick) c.choice.set(+v.ckpick, el.checked ? "get" : "skip");
+  else if ("cksmall" in v) { for (const f of c.data.files) if (f.small) c.choice.set(f.idx, el.checked ? "get" : "skip"); }
+  else return;
+  ckRedraw();
 }
 
 /* ===== screenshot viewer ===== */
@@ -2233,7 +2479,9 @@ main.addEventListener("click", e => {
   if (S.drawer !== id) openDrawer(id);
 });
 $("#bins").addEventListener("click", e => { const b = e.target.closest(".bin"); if (b) setMark(targets(), b.dataset.mark, {advance:true}); });
+$("#drawerIn").addEventListener("change", ckPick);
 $("#drawerIn").addEventListener("click", e => {
+  if (e.target.closest("#ckBox") && ckClick(e)) return;
   const star = e.target.closest("[data-rate]");
   if (star) { const it = S.items.find(i => i.id === S.drawer); const n = +star.dataset.rate; return setRating([S.drawer], it?.rating === n ? null : n); }
   const shot = e.target.closest("[data-shot]");
@@ -2546,6 +2794,83 @@ $("#syncPage").addEventListener("click", async e => {
 });
 if (location.hash === "#sync") openSyncPage();
 
+/* ===== disks: where your torrents are =====
+   Filled by `bbt-server scan`, run on the machine that has the disks. bbt itself sees none. */
+const DK = {data: null, q: "", vol: "", state: ""};
+const DK_SHOW = 100;
+const fmtBytes = b => b >= 1099511627776 ? (b / 1099511627776).toFixed(2) + " TB" : b && b < 1048576 ? Math.max(1, Math.round(b / 1024)) + " KB" : fmtSize(b);
+const DK_FILTERS = {found:"On disk", gaps:"Missing or unfinished", unchecked:"Not looked for yet", gone:"Not in Transmission"};
+const dkVol = id => DK.data.volumes.find(v => v.id === id);
+// A path without its drive's own folder in front.
+const dkInside = (path, vol) => vol && vol.mount !== "/" && path.startsWith(vol.mount + "/") ? path.slice(vol.mount.length) : path;
+function dkStatus(h) {
+  if (!h.in_client) return ["gone", "Not in Transmission"];
+  if (!h.files) return ["none", "No file chosen"];
+  if (h.state === "found") return ["found", "On disk"];
+  // Transmission's own record says so, even for a drive that is away.
+  if (!h.complete) return ["gaps", "Unfinished"];
+  if (h.state === "unchecked") return ["unchecked", "Not looked for yet"];
+  return ["gaps", h.state === "missing" ? "Files not found" : "Some files missing"];
+}
+function dkDrives(d) {
+  const sum = d.held.reduce((n, h) => n + h.size_bytes, 0), tied = d.held.filter(h => h.torrent_id).length;
+  return `<section class="sp-card"><h4>Drives</h4><div class="rr-wrap"><table class="sp-log"><thead><tr><th>Drive</th><th>Format</th><th class="n">Torrents</th><th class="n">Their size</th><th class="n">Free</th><th>Seen</th></tr></thead><tbody>
+    ${d.volumes.map(v => `<tr class="${v.connected ? "" : "bad"}"><td title="${esc(v.mount)}">${esc(v.name)}</td><td>${v.fs ? esc(v.fs) + (v.writable === false ? ", read-only" : "") : "—"}</td><td class="n">${v.torrents}</td><td class="n">${fmtBytes(v.bytes)}</td><td class="n">${v.free_bytes != null && v.total_bytes ? `${fmtBytes(v.free_bytes)} of ${fmtBytes(v.total_bytes)}` : "—"}</td><td>${v.connected ? "Connected" : v.seen_at ? `Last connected ${fmtWhen(v.seen_at)}` : "Not connected during a scan yet"}</td></tr>`).join("")}
+    </tbody></table></div>
+    <p class="hint">${plural(d.held.length, "torrent")}, ${fmtBytes(sum)} chosen to download; ${tied} tied to a torrent in bbt's lists. Sizes leave out files you deselected. A drive that was not connected keeps what bbt last knew about it.</p></section>`;
+}
+function dkTwice(d) {
+  const t = d.duplicates;
+  if (!t.group_count) return `<section class="sp-card"><h4>Held twice</h4><p class="hint">No big file is held by more than one torrent.</p></section>`;
+  return `<section class="sp-card"><h4>Held twice</h4>
+    <p><b>${plural(t.group_count, "big file")}</b> ${t.group_count === 1 ? "is" : "are"} held by more than one torrent. Keeping one copy of each would free <b>${fmtBytes(t.extra_bytes)}</b>.</p>
+    <p class="hint">${t.proved_bytes ? `${fmtBytes(t.proved_bytes)} of that is certain: the torrents' own checksums agree. For the rest only` : "Only"} the size matches, which is rarely chance for a file this big. Files you deselected are not counted. bbt only shows these for now; it removes nothing.</p>
+    ${t.groups.map(g => `<details class="dk-dup"><summary><b>${fmtBytes(g.size_bytes)} × ${g.files.length}</b><span class="tag${g.proved ? " state" : ""}"${g.proved ? ' style="--state:var(--got)"' : ""}>${g.proved ? "Identical" : "Same size"}</span><span class="dk-name">${esc(g.files[0].path.split("/").pop())}</span></summary>
+      <ul>${g.files.map(f => `<li><span class="dk-name">${esc(f.path)}</span><span>${esc(dkVol(f.volume_id)?.name ?? "")}</span></li>`).join("")}</ul></details>`).join("")}
+    ${t.group_count > t.groups.length ? `<p class="hint">and ${t.group_count - t.groups.length} smaller ones</p>` : ""}</section>`;
+}
+function dkRows() {
+  const q = DK.q.trim().toLowerCase();
+  const hits = DK.data.held.filter(h => (!q || h.name.toLowerCase().includes(q) || (h.path ?? "").toLowerCase().includes(q)) && (!DK.vol || h.volume_id === +DK.vol) && (!DK.state || dkStatus(h)[0] === DK.state));
+  if (!hits.length) return `<p class="hint">No torrent fits.</p>`;
+  return `<div class="rr-wrap"><table class="sp-log"><thead><tr><th>Torrent</th><th class="n">Size</th><th>Where</th><th>State</th></tr></thead><tbody>
+    ${hits.slice(0, DK_SHOW).map(h => { const v = dkVol(h.volume_id), [k, label] = dkStatus(h); return `<tr class="${k === "found" ? "" : "bad"}"><td class="dk-name">${esc(h.name)}</td><td class="n">${fmtBytes(h.size_bytes)}</td><td class="dk-name" title="${esc(h.path ?? "")}">${v ? `<b>${esc(v.name)}</b> ` : ""}${esc(h.path ? dkInside(h.path, v) : "Not placed yet")}</td><td title="${h.checked_at ? `Looked for ${fmtWhen(h.checked_at)}` : "Never looked for"}">${label}</td></tr>`; }).join("")}
+    </tbody></table></div>${hits.length > DK_SHOW ? `<p class="hint">Showing ${DK_SHOW} of ${hits.length}. Search to narrow it down.</p>` : `<p class="hint">${plural(hits.length, "torrent")}</p>`}`;
+}
+function dkFind(d) {
+  return `<section class="sp-card"><h4>Find a torrent</h4>
+    <div class="dk-find"><label class="sr" for="dkQ">Search names and folders</label><input type="search" id="dkQ" placeholder="Search names and folders" value="${esc(DK.q)}">
+    <label class="sr" for="dkVolSel">Drive</label><select id="dkVolSel"><option value="">Every drive</option>${d.volumes.map(v => `<option value="${v.id}" ${+DK.vol === v.id ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>
+    <label class="sr" for="dkStateSel">State</label><select id="dkStateSel"><option value="">Any state</option>${Object.entries(DK_FILTERS).map(([k, l]) => `<option value="${k}" ${DK.state === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div id="dkList">${dkRows()}</div></section>`;
+}
+const DK_HOWTO = `<p>bbt can't see your disks from where it runs. On the Mac that has Transmission, in bbt's folder, run:</p><pre>cargo run --release -p bbt-server -- scan</pre>
+  <p class="hint">It reads Transmission's own records and looks for each torrent's files. It changes nothing on any disk, and asks the tracker nothing. Run it again when drives or torrents change; add <code>--dry-run</code> to see what it would send.</p>`;
+function renderDiskPage() {
+  const d = DK.data; if (!d) return;
+  $("#dkWhen").textContent = d.scanned_at ? `Disks looked at ${fmtAgo(d.scanned_at)}` : "";
+  if (!d.held.length) { $("#dkBody").innerHTML = `<section class="sp-card"><h4>Nothing here yet</h4>${DK_HOWTO}</section>`; return; }
+  $("#dkBody").innerHTML = (d.scanned_at ? dkDrives(d) : `<section class="sp-card"><h4>Disks not looked at yet</h4>${DK_HOWTO}</section>`) + dkTwice(d) + dkFind(d)
+    + (d.scanned_at ? `<section class="sp-card"><h4>Look again</h4>${DK_HOWTO}</section>` : "");
+}
+async function openDiskPage() {
+  const dlg = $("#diskPage");
+  if (!dlg.open) dlg.showModal();
+  try { DK.data = await api("GET", "/api/catalog"); renderDiskPage(); }
+  catch (e) { $("#dkBody").innerHTML = `<p class="err">Couldn't load the disks page. ${esc(e.message)}</p>`; }
+}
+$("#dkBtn").onclick = openDiskPage;
+$("#diskPage").addEventListener("close", () => { if (location.hash === "#disks") history.replaceState(null, "", location.pathname); });
+// Only the table is redrawn, so the search box keeps its place.
+$("#diskPage").addEventListener("input", e => {
+  if (e.target.id === "dkQ") DK.q = e.target.value;
+  else if (e.target.id === "dkVolSel") DK.vol = e.target.value;
+  else if (e.target.id === "dkStateSel") DK.state = e.target.value;
+  else return;
+  $("#dkList").innerHTML = dkRows();
+});
+if (location.hash === "#disks") openDiskPage();
+
 /* ===== ranking models ===== */
 async function loadModels() {
   try {
@@ -2614,6 +2939,7 @@ document.addEventListener("keydown", e => {
   if (IR.open) { if (!document.querySelector("dialog[open]")) irKey(e); return; }
   if (e.target.matches?.("input[type=search],input[type=text],input[type=number],input[type=date],select")) { if (k === "Escape") e.target.blur(); return; }
   if (document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (k !== "Escape" && e.target.closest?.("#ckBox")) return; // the check's own controls use the arrows, Space and Enter
   const step = S.grid ? gridCols() : 1;
   // WCAG 2.1.4: single-character shortcuts can be turned off in Settings.
   if (!S.keys && !["Escape", "Enter", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(k)) return;

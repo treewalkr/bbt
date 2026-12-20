@@ -46,6 +46,10 @@ main:focus{outline:none}
 .sync{margin-top:auto;position:sticky;bottom:-16px;background:var(--panel);padding:10px 8px 16px;margin-bottom:-16px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:8px}
 .sync button{border:1px solid var(--line);background:var(--raise);border-radius:var(--r-s);padding:6px 10px}
 .sync button:hover{border-color:var(--muted)}
+/* Sync on its own line, the page buttons sharing the next */
+.syncrow{display:flex;flex-wrap:wrap;gap:6px}
+.syncrow button{flex:1}
+.syncrow #syncBtn{flex:1 1 100%}
 .sync .prog{height:3px;background:var(--line);border-radius:2px;overflow:hidden}
 .sync .prog i{display:block;height:100%;width:0;background:var(--new);transition:width .3s}
 
@@ -260,9 +264,91 @@ dialog.sp{width:min(860px,96vw)}
 .sp-log{width:100%;border-collapse:collapse;font-size:12px}
 .sp-log td,.sp-log th{padding:4px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 .sp-log th{font-weight:500;color:var(--faint);font-size:11px}
-.sp-log td.n{text-align:right;font-variant-numeric:tabular-nums}
+.sp-log td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .sp-log tr.bad td{color:var(--muted)}
 /* Ranking report */
+/* disks page: the sync page's cards and tables, plus these */
+.sp select,.sp input[type=search]{border:1px solid var(--line);background:var(--raise);color:var(--text);border-radius:var(--r-s);padding:6px 10px;font:inherit;font-size:13px}
+.sp pre{margin:8px 0;padding:8px 10px;background:var(--raise);border:1px solid var(--line);border-radius:var(--r-s);font-size:12px;overflow-x:auto;user-select:all}
+.dk-find{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.dk-find input{flex:1;min-width:180px}
+.dk-name{overflow-wrap:anywhere}
+.dk-dup{border-top:1px solid var(--line);padding:6px 0;font-size:13px}
+.dk-dup summary{display:flex;align-items:baseline;gap:8px;cursor:pointer;font-variant-numeric:tabular-nums}
+.dk-dup summary>b,.dk-dup summary>.tag{flex:none;white-space:nowrap}
+.dk-dup summary .dk-name{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.dk-dup ul{list-style:none;margin:6px 0 2px;padding:0 0 0 12px;display:flex;flex-direction:column;gap:4px;font-size:12px}
+.dk-dup li{display:flex;justify-content:space-between;gap:12px}
+.dk-dup li span:last-child{flex:none;color:var(--muted)}
+/* ---------- the download check, in the details ---------- */
+.ckbox:empty{display:none}
+button.tag{font:inherit;font-size:11px;line-height:16px;cursor:pointer}
+.check{container-type:inline-size;background:var(--ink);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;animation:ck-arrive .22s cubic-bezier(.16,1,.3,1)}
+@keyframes ck-arrive{from{opacity:0;transform:translateY(6px)}}
+.check .p{overflow-wrap:anywhere}
+.ck-head{padding:14px 14px 4px;display:grid;grid-template-columns:auto 1fr;gap:4px 10px;align-items:start}
+.ck-head .ico{color:var(--watch);margin-top:2px}
+.ck-head h5{margin:0;font-size:15px;font-weight:600;line-height:1.35}
+.ck-head h5:focus{outline:none}
+.ck-head p{grid-column:2;margin:0;font-size:13px;color:var(--muted)}
+.ck-group{padding:12px 14px 0}
+.ck-gh{display:flex;align-items:baseline;justify-content:space-between;gap:4px 10px;flex-wrap:wrap;margin:0 0 4px}
+.ck-gh h6{margin:0;font-size:12px;font-weight:600;color:var(--muted)}
+.ck-gh h6 span{font-weight:400;color:var(--faint);margin-left:6px}
+.ck-gh .sets{display:flex;gap:10px;font-size:12px;color:var(--faint)}
+.ck-files{list-style:none;margin:0;padding:0}
+.ck-file{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;padding:10px 0;border-top:1px solid var(--line)}
+.ck-file .f{font-weight:500;overflow-wrap:anywhere}
+.ck-file .s{color:var(--muted);font-size:13px;white-space:nowrap}
+.ck-match{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:baseline;gap:3px 8px;font-size:12px;color:var(--muted)}
+.ck-match b{color:var(--text);font-weight:500}
+.ck-choice{grid-column:1/-1;display:flex;border:1px solid var(--line);border-radius:var(--r-s);overflow:hidden;width:max-content;max-width:100%;margin-top:2px}
+.ck-choice label{position:relative;display:block;cursor:pointer}
+.ck-choice input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.ck-choice span{display:block;padding:5px 12px;font-size:13px;color:var(--muted);background:var(--panel);border-left:1px solid var(--line);white-space:nowrap}
+.ck-choice label:first-child span{border-left:0}
+.ck-choice label:hover span{color:var(--text)}
+.ck-choice input:checked + span{background:var(--text);color:var(--ink);font-weight:600}
+.ck-choice input:focus-visible + span{outline:2px solid var(--focus);outline-offset:-2px}
+.ck-then{grid-column:1/-1;margin:0;font-size:12px;color:var(--faint)}
+.ck-new{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:6px 0;border-top:1px solid var(--line);cursor:pointer;font-size:13px}
+.ck-new.lone{border-top:0}
+.ck-new input{accent-color:var(--text);align-self:center;margin:0}
+.ck-new i{width:0;margin-right:-10px}
+.ck-new:has(i){cursor:default}
+.ck-new .f{overflow-wrap:anywhere}
+.ck-new .s{color:var(--muted);white-space:nowrap}
+.ck-new:has(input:not(:checked)) .f{color:var(--faint);text-decoration:line-through}
+.ck-more{margin:8px 0 2px;font-size:12px;color:var(--muted)}
+.ck-foot{position:sticky;bottom:0;margin-top:12px;padding:12px 14px 14px;background:var(--ink);border-top:1px solid var(--line);border-radius:0 0 10px 10px;display:flex;flex-direction:column;gap:8px}
+.ck-foot p{margin:0}
+.ck-sum{font-size:13px}
+.ck-sum b{font-weight:600}
+.ck-space{font-size:12px;color:var(--muted)}
+.ck-space.over{color:var(--watch)}
+.drawer .ck-foot .acts{grid-template-columns:1fr auto}
+.drawer .ck-foot .acts:has(> :only-child){grid-template-columns:1fr}
+.drawer .acts button:disabled{opacity:.55;cursor:default}
+.ck-foot .hint{font-size:12px;color:var(--faint)}
+.ck-err,.ck-warn{padding:8px 10px;border:1px solid;border-radius:var(--r-s);font-size:13px;display:flex;gap:8px;align-items:flex-start}
+.ck-err{color:#F3A3B6}
+.ck-warn{color:var(--watch)}
+.ck-err .linkbtn,.ck-warn .linkbtn{color:inherit}
+.ck-err .ico,.ck-warn .ico{flex:none}
+.hide-titles .check .f:not(.plain),.hide-titles .check .t{filter:blur(6px)}
+.hide-titles.peek .check .f:not(.plain),.hide-titles.peek .check .t{filter:none}
+@media (max-width:760px){
+  .drawer .in>.ckbox{order:1}
+  /* The sorting buttons hold the bottom edge here. */
+  .ck-foot{position:static}
+  .ck-choice span{padding:10px 16px}
+  .ck-new{padding:11px 0}
+}
+.drawer .dk-copies li{flex-direction:column;gap:2px}
+.drawer .dk-copies li .dk-name{flex:initial;color:var(--muted);font-size:12px}
+.hide-titles .dk-name{filter:blur(6px)}
+.hide-titles.peek .dk-name{filter:none}
+
 .rr-head{display:flex;justify-content:flex-end;font-size:13px;color:var(--muted)}
 .rr-head select{margin-left:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:var(--r-s);padding:4px 8px}
 .rr-sec h4{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
