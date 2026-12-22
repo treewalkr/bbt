@@ -242,6 +242,18 @@ CREATE TABLE removed_files (
 ) WITHOUT ROWID;
 ";
 
+/// Torrents bbt moved (see `moves`): the client's record names the old place for some
+/// minutes after, and a scan in between must not put them back there.
+const SCHEMA_V16: &str = "
+CREATE TABLE moved_torrents (
+    hash      TEXT    PRIMARY KEY,
+    old_path  TEXT    NOT NULL,
+    volume_id INTEGER NOT NULL,
+    path      TEXT    NOT NULL,
+    moved_at  INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
 /// Snapshots older than this are thinned to the last one of each day.
 pub const SNAPSHOT_FULL_DAYS: i64 = 45;
 
@@ -376,6 +388,12 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(SCHEMA_V15)?;
             tx.pragma_update(None, "user_version", 15)?;
+            tx.commit()?;
+        }
+        if version < 16 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_V16)?;
+            tx.pragma_update(None, "user_version", 16)?;
             tx.commit()?;
         }
         Ok(Self { conn })

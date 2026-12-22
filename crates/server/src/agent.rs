@@ -17,12 +17,13 @@
 //! the disks again when asked.
 
 use crate::copies::{self, Compared, Tickets};
+use crate::relocate::{self, Loads, Watch};
 use crate::scan::{self, ClientTorrent};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
@@ -49,6 +50,20 @@ pub enum Work {
         which: Side,
         trash: bool,
     },
+    /// Copy a torrent from the folder `from` to `to`, on the drive at `mount`, and read
+    /// the copy back (see `relocate`). On one drive there is nothing to copy.
+    Carry {
+        hash: String,
+        from: String,
+        mount: String,
+        to: String,
+    },
+    /// Put a checked copy in its place.
+    CarryIn { ticket: u64 },
+    /// Remove a copy the client was not told of after all.
+    CarryBack { ticket: u64 },
+    /// Remove the original, once the client's record names the new place.
+    CarryOff { ticket: u64, trash: bool },
     /// Look at the disks again and tell the server what is where.
     Scan,
 }
@@ -102,6 +117,14 @@ pub enum Done {
     Differ {
         at: u64,
     },
+    /// The torrent is copied, and the copy reads back the same.
+    Carried {
+        ticket: u64,
+    },
+    /// Both folders are on one drive, and nothing is in the way there.
+    SameDrive,
+    /// The client has not written the new place down: ask again.
+    NotYet,
     Ok,
     /// Why not, in words that can end a sentence. `side` names the file it is about.
     Failed {
@@ -163,6 +186,8 @@ struct Waiter {
     tell: oneshot::Sender<Done>,
     /// How far the helper says it has read.
     read: Arc<AtomicU64>,
+    /// Set when the job is to be given up.
+    stop: Arc<AtomicBool>,
     /// When the job was given, or the helper last said it was still at it.
     heard: Instant,
 }
@@ -226,6 +251,12 @@ impl Board {
         true
     }
 
+    /// Whether the helper is to give up a job: it was told to, or nobody waits any more.
+    pub fn stops(&self, id: u64) -> bool {
+        let inner = self.inner.lock().expect("board lock");
+        (inner.waiting.get(&id)).is_none_or(|w| w.stop.load(Ordering::Relaxed))
+    }
+
     /// Give the helper a job and wait to hear how it went: up to `wait`, and for as
     /// long after as it keeps saying it is still at it.
     pub async fn run(&self, work: Work, wait: Duration) -> Result<Done, Missed> {
@@ -239,6 +270,17 @@ impl Board {
         wait: Duration,
         read: Arc<AtomicU64>,
     ) -> Result<Done, Missed> {
+        self.run_stoppable(work, wait, read, Arc::default()).await
+    }
+
+    /// [`Board::run_watched`], given up by the helper when `stop` is set.
+    pub async fn run_stoppable(
+        &self,
+        work: Work,
+        wait: Duration,
+        read: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Done, Missed> {
         let (tell, mut told) = oneshot::channel();
         let id = {
             let mut inner = self.inner.lock().expect("board lock");
@@ -246,7 +288,13 @@ impl Board {
             let id = inner.last_id;
             inner.queue.push_back(Job { id, work });
             let heard = Instant::now();
-            inner.waiting.insert(id, Waiter { tell, read, heard });
+            let waiter = Waiter {
+                tell,
+                read,
+                stop,
+                heard,
+            };
+            inner.waiting.insert(id, waiter);
             id
         };
         self.wake.notify_one();
@@ -390,6 +438,7 @@ pub fn place(client_dir: &Path, folder: &str, files: &[Place]) -> Vec<Placed> {
     files.iter().map(one).collect()
 }
 
+#[derive(Clone)]
 pub struct Options {
     /// Where bbt answers.
     pub server: String,
@@ -459,6 +508,79 @@ async fn compare(
     }
 }
 
+/// Copy a torrent on a thread of its own, telling the server meanwhile how far it is
+/// and hearing from it whether to give up.
+async fn carry(
+    http: &reqwest::Client,
+    opts: &Options,
+    loads: &Arc<Mutex<Loads>>,
+    id: u64,
+    (hash, from, mount, to): (String, String, String, String),
+) -> Done {
+    let server = opts.server.trim_end_matches('/');
+    let (done, stop) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (dir, held, seen, halt) = (
+        opts.client_dir.clone(),
+        loads.clone(),
+        done.clone(),
+        stop.clone(),
+    );
+    println!("Moving torrent {hash} to {to}");
+    let mut copying = tokio::task::spawn_blocking(move || -> Result<Done> {
+        let load = relocate::look(&dir, &hash, &from, &mount, &to)?;
+        if load.same_drive {
+            return Ok(Done::SameDrive);
+        }
+        let watch = Watch {
+            done: &seen,
+            stop: &halt,
+        };
+        let ticket = relocate::copy(load, &held, &watch).map_err(|e| {
+            if scan::on_drive(Path::new(&to), Path::new(&mount)) {
+                return e;
+            }
+            eprintln!("{e:#}");
+            anyhow::anyhow!("{mount} was disconnected while bbt was copying to it")
+        })?;
+        Ok(Done::Carried { ticket })
+    });
+    loop {
+        tokio::select! {
+            ended = &mut copying => return match ended {
+                Ok(Ok(done)) => done,
+                Ok(Err(e)) => failed(e),
+                Err(e) => failed(anyhow::anyhow!("the helper broke off: {e}")),
+            },
+            () = tokio::time::sleep(BEAT) => {
+                let bytes = done.load(Ordering::Relaxed);
+                let request = http
+                    .post(format!("{server}/api/agent/beat"))
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(serde_json::to_vec(&Beat { id, bytes }).unwrap_or_default());
+                // A beat that is lost is made up for by the next.
+                if let Ok(heard) = scan::send(request, server).await {
+                    let heard = serde_json::from_slice::<serde_json::Value>(&heard);
+                    if heard.is_ok_and(|v| v["stop"] == true) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Do quick disk work on a thread of its own.
+async fn aside(work: impl FnOnce() -> Result<Done> + Send + 'static) -> Done {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(done)) => done,
+        Ok(Err(e)) => failed(e),
+        Err(e) => failed(anyhow::anyhow!("the helper broke off: {e}")),
+    }
+}
+
 fn failed(e: anyhow::Error) -> Done {
     Done::Failed {
         error: format!("{e:#}"),
@@ -471,6 +593,7 @@ async fn work(
     http: &reqwest::Client,
     opts: &Options,
     tickets: &Arc<Mutex<Tickets>>,
+    loads: &Arc<Mutex<Loads>>,
     job: Job,
 ) -> Done {
     match job.work {
@@ -531,6 +654,28 @@ async fn work(
                 Err(e) => failed(anyhow::anyhow!("the helper broke off: {e}")),
             }
         }
+        Work::Carry {
+            hash,
+            from,
+            mount,
+            to,
+        } => carry(http, opts, loads, job.id, (hash, from, mount, to)).await,
+        Work::CarryIn { ticket } => {
+            let held = loads.clone();
+            aside(move || relocate::put_in(&held, ticket).map(|()| Done::Ok)).await
+        }
+        Work::CarryBack { ticket } => {
+            let held = loads.clone();
+            aside(move || relocate::take_back(&held, ticket).map(|()| Done::Ok)).await
+        }
+        Work::CarryOff { ticket, trash } => {
+            let (held, dir) = (loads.clone(), opts.client_dir.clone());
+            aside(move || {
+                let gone = relocate::clear(&dir, &held, ticket, trash)?;
+                Ok(if gone { Done::Ok } else { Done::NotYet })
+            })
+            .await
+        }
         Work::Scan => {
             let scan = scan::Options {
                 server: opts.server.trim_end_matches('/').to_string(),
@@ -565,6 +710,8 @@ pub async fn run(opts: &Options) -> Result<()> {
     println!("Waiting for work from bbt at {server}. Ctrl-C stops it.");
     // Pairs of files this run of the helper read and found the same.
     let tickets = Arc::new(Mutex::new(Tickets::default()));
+    // Torrents it copied, on their way to their new place.
+    let loads = Arc::new(Mutex::new(Loads::default()));
     let mut reached = true;
     loop {
         let job = match ask(&http, server).await {
@@ -585,21 +732,42 @@ pub async fn run(opts: &Options) -> Result<()> {
             }
         };
         let Some(job) = job else { continue };
-        let id = job.id;
-        let done = work(&http, opts, &tickets, job).await;
-        if let Done::Failed { error, .. } = &done {
-            eprintln!("Not done: {error}");
+        let (http, opts) = (http.clone(), opts.clone());
+        let (tickets, loads) = (tickets.clone(), loads.clone());
+        // A torrent can take an hour to copy: other work goes on beside it.
+        let long = matches!(job.work, Work::Carry { .. });
+        let doing = async move { see_to(&http, &opts, &tickets, &loads, job).await };
+        if long {
+            tokio::spawn(doing);
+        } else {
+            doing.await;
         }
-        let outcome = Outcome { id, done };
-        let mut tries = 0;
-        while let Err(e) = tell(&http, server, &outcome).await {
-            tries += 1;
-            if tries == 3 {
-                eprintln!("bbt never heard how that went: {e:#}");
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Do one job and tell the server how it went.
+async fn see_to(
+    http: &reqwest::Client,
+    opts: &Options,
+    tickets: &Arc<Mutex<Tickets>>,
+    loads: &Arc<Mutex<Loads>>,
+    job: Job,
+) {
+    let id = job.id;
+    let done = work(http, opts, tickets, loads, job).await;
+    if let Done::Failed { error, .. } = &done {
+        eprintln!("Not done: {error}");
+    }
+    let outcome = Outcome { id, done };
+    let server = opts.server.trim_end_matches('/');
+    let mut tries = 0;
+    while let Err(e) = tell(http, server, &outcome).await {
+        tries += 1;
+        if tries == 3 {
+            eprintln!("bbt never heard how that went: {e:#}");
+            break;
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

@@ -22,18 +22,18 @@ use std::time::SystemTime;
 
 /// A file as it was when the helper read it.
 #[derive(Debug, Clone, PartialEq)]
-struct Seen {
-    path: PathBuf,
+pub(crate) struct Seen {
+    pub(crate) path: PathBuf,
     /// The folder the client saves its torrent in.
-    root: PathBuf,
-    len: u64,
-    modified: SystemTime,
+    pub(crate) root: PathBuf,
+    pub(crate) len: u64,
+    pub(crate) modified: SystemTime,
     dev: u64,
     ino: u64,
 }
 
 impl Seen {
-    fn look(path: PathBuf, root: PathBuf) -> Result<Self> {
+    pub(crate) fn look(path: PathBuf, root: PathBuf) -> Result<Self> {
         // Not through a link: what would be removed is the link, and its room is nothing.
         let Ok(meta) = path.symlink_metadata() else {
             bail!("it is not at {}", path.display());
@@ -260,7 +260,7 @@ pub fn share(tickets: &Mutex<Tickets>, ticket: u64, give: Side) -> Result<(PathB
 /// Move a file to the Trash of the drive it is on. macOS does the moving, so the
 /// file lands where the Finder shows it and can be put back by hand.
 #[cfg(target_os = "macos")]
-fn to_trash(path: &Path) -> Result<()> {
+pub(crate) fn to_trash(path: &Path) -> Result<()> {
     const SCRIPT: &str = r#"ObjC.import("Foundation");
 function run(argv) {
   var err = $();
@@ -297,7 +297,7 @@ function run(argv) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn to_trash(_path: &Path) -> Result<()> {
+pub(crate) fn to_trash(_path: &Path) -> Result<()> {
     bail!("moving a file to the Trash is only built for a Mac")
 }
 

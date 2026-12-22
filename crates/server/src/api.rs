@@ -7,6 +7,7 @@ use crate::dedup;
 use crate::hosts;
 use crate::images::ImageCache;
 use crate::metainfo::{self, Metainfo};
+use crate::moves;
 use crate::older;
 use crate::perf::{self, Perf};
 use crate::queries::{Filter, Mark, Sort, View};
@@ -53,6 +54,8 @@ pub struct AppState {
     pub(crate) agent: agent::Board,
     /// Freeing the room of files held twice: the run in hand, or the last one.
     pub(crate) dedup: dedup::Runs,
+    /// Moving torrents: the run in hand, or the last one.
+    pub(crate) moves: moves::Runs,
 }
 
 impl AppState {
@@ -107,6 +110,7 @@ impl AppState {
             transmission,
             agent: agent::Board::default(),
             dedup: dedup::Runs::default(),
+            moves: moves::Runs::default(),
             db_path: db_path.into(),
             store: Mutex::new(Store::open(db_path)?),
             sync_lock: Mutex::new(()),
@@ -159,7 +163,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/agent/scan", post(agent_scan))
         .route("/api/dedup", get(dedup_page).post(dedup_start))
         .route("/api/dedup/stop", post(dedup_stop))
+        .route("/api/moves", get(moves_page).post(moves_start))
+        .route("/api/moves/stop", post(moves_stop))
         .route("/api/catalog", get(catalog))
+        .route("/api/catalog/forget", post(catalog_forget))
         .route("/api/catalog/known", get(catalog_known))
         .route(
             "/api/catalog/torrents",
@@ -1486,7 +1493,8 @@ async fn agent_done(
 
 /// `bbt-server agent` says it is still at a job, and how far it has read.
 async fn agent_beat(State(s): State<Arc<AppState>>, Json(beat): Json<agent::Beat>) -> Json<Value> {
-    Json(json!({ "heard": s.agent.beat(&beat) }))
+    let heard = s.agent.beat(&beat);
+    Json(json!({ "heard": heard, "stop": s.agent.stops(beat.id) }))
 }
 
 const HELPER_AWAY: &str = "bbt's helper isn't running. Start it on the Mac that has Transmission \
@@ -1599,11 +1607,8 @@ async fn dedup_start(
     let steps =
         dedup::steps(&groups, &body.items).map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
     let now = chrono::Utc::now().timestamp();
-    if !s.dedup.begin(steps, body.trash, now) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "bbt is already working through a list. Wait for it to finish.".into(),
-        ));
+    if s.moves.running() || !s.dedup.begin(steps, body.trash, now) {
+        return Err(ApiError(StatusCode::CONFLICT, BUSY.into()));
     }
     tokio::spawn(dedup::run(s.clone()));
     Ok(Json(json!({ "run": s.dedup.status() })))
@@ -1615,6 +1620,120 @@ async fn dedup_stop(
     Json(AgentAsk {}): Json<AgentAsk>,
 ) -> Json<Value> {
     Json(json!({ "stopping": s.dedup.stop() }))
+}
+
+const BUSY: &str = "bbt is already working on your files. Wait for it to finish.";
+
+/// The catalog, and what the client says of every torrent in it that it has.
+async fn movable(
+    s: &AppState,
+    client: &Transmission,
+) -> Result<
+    (
+        crate::catalog::Catalog,
+        Result<Vec<transmission::Doing>, String>,
+    ),
+    ApiError,
+> {
+    let catalog = s.store.lock().await.catalog()?;
+    let hashes: Vec<String> = (catalog.held.iter().filter(|h| h.in_client))
+        .map(|h| h.hash.clone())
+        .collect();
+    let doings = match tokio::time::timeout(CLIENT_WAIT, client.doings(&hashes)).await {
+        Ok(Ok(doings)) => Ok(doings),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(transmission::Error::Unreachable.to_string()),
+    };
+    Ok((catalog, doings))
+}
+
+/// What can be moved now, and how the run in hand (or the last one) is going. While
+/// one is going it is asked for every second, and leaves the torrents out.
+async fn moves_page(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    let mut v = json!({
+        "agent": { "on": s.agent.on() },
+        "transmission": { "on": s.transmission.is_some() },
+        "run": s.moves.status(),
+    });
+    if s.moves.running() {
+        return Ok(Json(v));
+    }
+    let Some(client) = &s.transmission else {
+        return Ok(Json(v));
+    };
+    let (catalog, doings) = movable(&s, client).await?;
+    if let Err(e) = &doings {
+        v["transmission"]["error"] = json!(e);
+    }
+    let doings = doings.ok();
+    let one = |h: &crate::catalog::Held| {
+        let doing = doings.iter().flatten().find(|d| d.hash == h.hash);
+        let why = moves::why(h, &catalog.volumes, doings.as_deref());
+        (
+            h.hash.clone(),
+            json!({ "doing": doing.map(|d| d.doing), "why": why }),
+        )
+    };
+    v["torrents"] = Value::Object(catalog.held.iter().map(one).collect());
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct MovesBody {
+    hashes: Vec<String>,
+    volume_id: i64,
+    /// From the top of the drive, starting with a slash.
+    folder: String,
+    /// Originals go to the Trash. False: they are deleted once the copy is checked.
+    #[serde(default)]
+    trash: bool,
+}
+
+/// Move the chosen torrents, apart from this request.
+async fn moves_start(
+    State(s): State<Arc<AppState>>,
+    Json(body): Json<MovesBody>,
+) -> ApiResult<Value> {
+    let Some(client) = &s.transmission else {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Transmission's address is not set (TRANSMISSION_RPC_URL in .env).".into(),
+        ));
+    };
+    if !s.agent.on() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            HELPER_AWAY.into(),
+        ));
+    }
+    let (catalog, doings) = movable(&s, client).await?;
+    let doings = doings.map_err(|why| ApiError(StatusCode::BAD_GATEWAY, why))?;
+    let (to, steps) = moves::steps(
+        &catalog,
+        &doings,
+        &body.hashes,
+        body.volume_id,
+        &body.folder,
+    )
+    .map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+    let now = chrono::Utc::now().timestamp();
+    let busy = s.dedup.status().is_some_and(|run| run.running);
+    if busy || !s.moves.begin(to, steps, body.trash, now) {
+        return Err(ApiError(StatusCode::CONFLICT, BUSY.into()));
+    }
+    tokio::spawn(moves::run(s.clone()));
+    Ok(Json(json!({ "run": s.moves.status() })))
+}
+
+#[derive(Deserialize)]
+struct MovesStop {
+    /// Give up the copy in hand too, instead of finishing it.
+    #[serde(default)]
+    now: bool,
+}
+
+async fn moves_stop(State(s): State<Arc<AppState>>, Json(body): Json<MovesStop>) -> Json<Value> {
+    Json(json!({ "stopping": s.moves.stop(body.now) }))
 }
 
 /// The .torrent file kept by the check, for the browser to save: the way round a
@@ -1682,6 +1801,18 @@ async fn catalog(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     let mut v = serde_json::to_value(store.catalog()?).map_err(|e| anyhow::anyhow!(e))?;
     v["duplicates"] = serde_json::to_value(store.duplicates()?).map_err(|e| anyhow::anyhow!(e))?;
     Ok(Json(v))
+}
+
+/// Forget what scans found. Nothing on any disk is touched, nor the kept .torrent files.
+async fn catalog_forget(
+    State(s): State<Arc<AppState>>,
+    Json(AgentAsk {}): Json<AgentAsk>,
+) -> ApiResult<Value> {
+    if s.moves.running() || s.dedup.status().is_some_and(|run| run.running) {
+        return Err(ApiError(StatusCode::CONFLICT, BUSY.into()));
+    }
+    let forgotten = s.store.lock().await.forget_scans()?;
+    Ok(Json(json!({ "forgotten": forgotten })))
 }
 
 /// The torrents bbt already holds the .torrent file of, so a scan sends only new ones.
@@ -3547,6 +3678,316 @@ mod tests {
         // The torrent that lost its only file left the client: nothing to watch over.
         assert_eq!(count("SELECT COUNT(*) FROM removed_files"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM held WHERE NOT in_client"), 1);
+    }
+
+    async fn move_ended(app: &Router) -> Value {
+        let mut last = Value::Null;
+        until("the move ends", async || {
+            last = call(app, "GET", "/api/moves", None).await.1;
+            last["run"]["running"] == false
+        })
+        .await;
+        last
+    }
+
+    fn kinds(jobs: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
+        let kind = |j: &Value| j["work"]["kind"].as_str().unwrap().to_string();
+        jobs.lock().unwrap().iter().map(kind).collect()
+    }
+
+    const TWO_DRIVES: [(&str, &str); 4] = [
+        ("mac-1.mkv", "/"),
+        ("mac-2.mkv", "/"),
+        ("touch-1.mkv", "/Volumes/Touch"),
+        ("touch-2.mkv", "/Volumes/Touch"),
+    ];
+
+    async fn volume_id(app: &Router, name: &str) -> Value {
+        let (_, v) = call(app, "GET", "/api/catalog", None).await;
+        let volumes = v["volumes"].as_array().unwrap();
+        volumes.iter().find(|v| v["name"] == name).unwrap()["id"].clone()
+    }
+
+    #[tokio::test]
+    async fn forgets_what_scans_found() {
+        let (fake, client) = transmission::testing::start().await;
+        let (app, state, dir, h) = twice_app(client, &fake, &TWO_DRIVES).await;
+        {
+            let mut store = state.store.lock().await;
+            let set = "UPDATE held SET linked_by = 'download' WHERE hash = ?1";
+            store.conn.execute(set, [&h[0]]).unwrap();
+            store.note_shared(&h[0], 0, (&h[1], 0), 5).unwrap();
+            store.note_removed((&h[2], 0), false, 5).unwrap();
+        }
+        let (st, v) = call(&app, "POST", "/api/catalog/forget", Some(json!({}))).await;
+        assert_eq!((st, v), (StatusCode::OK, json!({ "forgotten": 3 })));
+        let (_, v) = call(&app, "GET", "/api/catalog", None).await;
+        assert_eq!(v["scanned_at"], Value::Null);
+        assert_eq!(v["volumes"], json!([]));
+        // The one downloaded through bbt stays, without a place.
+        let held = v["held"].as_array().unwrap();
+        assert_eq!((held.len(), &held[0]["hash"]), (1, &json!(h[0])));
+        assert_eq!(
+            (&held[0]["path"], &held[0]["in_client"]),
+            (&Value::Null, &json!(false))
+        );
+        // Every .torrent file is kept, and what bbt did itself is remembered.
+        let kept = std::fs::read_dir(dir.path().join("torrents")).unwrap();
+        assert_eq!(kept.count(), 4);
+        let store = state.store.lock().await;
+        assert_eq!(store.removed_unnoted().unwrap(), [(h[2].clone(), 0)]);
+        let shared = "SELECT COUNT(*) FROM shared_files";
+        let shared: u32 = store.conn.query_row(shared, [], |r| r.get(0)).unwrap();
+        assert_eq!(shared, 1);
+    }
+
+    #[tokio::test]
+    async fn moves_torrents_to_another_drive() {
+        let (fake, client) = transmission::testing::start().await;
+        let (app, state, _dir, h) = twice_app(client, &fake, &TWO_DRIVES).await;
+        let touch = volume_id(&app, "Touch").await;
+        let (st, v) = call(&app, "GET", "/api/moves", None).await;
+        assert_eq!((st, &v["run"]), (StatusCode::OK, &Value::Null));
+        assert_eq!(
+            v["torrents"][&h[0]],
+            json!({ "doing": "seeding", "why": null })
+        );
+        let asked = json!({ "hashes": [h[0], h[1], h[2]], "volume_id": touch, "folder": "/films" });
+        let (st, _) = call(&app, "POST", "/api/moves", Some(asked.clone())).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        // The second torrent's copy fails. The client is slow to write the first's
+        // new place down.
+        let (bad, tries) = (h[1].clone(), std::sync::atomic::AtomicU32::new(0));
+        let jobs = helper_saying(&app, move |job| {
+            let work = &job["work"];
+            match work["kind"].as_str().unwrap() {
+                "carry" if work["hash"] == bad.as_str() => {
+                    json!({ "kind": "failed", "error": "there is already a file at /x" })
+                }
+                "carry" if work["from"] == "/dl" && work["mount"] == "/Volumes/Touch" => {
+                    json!({ "kind": "carried", "ticket": job["id"] })
+                }
+                "carry_off" if tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 => {
+                    json!({ "kind": "not_yet" })
+                }
+                _ => json!({ "kind": "ok" }),
+            }
+        });
+        until("the helper asks for work", async || state.agent.on()).await;
+        let (st, v) = call(&app, "POST", "/api/moves", Some(asked.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["run"]["to"]["folder"], "/Volumes/Touch/films");
+        // One thing at a time.
+        let (st, _) = call(&app, "POST", "/api/moves", Some(asked)).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let v = move_ended(&app).await;
+        let steps = v["run"]["steps"].as_array().unwrap();
+        let states: Vec<&str> = steps.iter().map(|s| s["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["done", "failed", "done"], "{v}");
+        assert_eq!(
+            steps[1]["note"],
+            "There is already a file at /x. The original is untouched."
+        );
+        let done = kinds(&jobs);
+        assert_eq!(done.iter().filter(|k| *k == "carry_in").count(), 2);
+        assert!(done.iter().filter(|k| *k == "carry_off").count() >= 5);
+        assert_eq!(done.last().unwrap(), "scan");
+        // The original goes for good only because nothing else was asked.
+        let taken = jobs.lock().unwrap().clone();
+        let off = taken.iter().find(|j| j["work"]["kind"] == "carry_off");
+        assert_eq!(off.unwrap()["work"]["trash"], false);
+        // The client was told after the copy was in place, never to copy anything
+        // itself, and then once more so it lets go of the old files.
+        let calls = fake.calls.lock().unwrap().clone();
+        let told: Vec<(&Value, &Value)> = (calls.iter())
+            .filter(|c| c["method"] == "torrent-set-location")
+            .map(|c| (&c["arguments"]["ids"][0], &c["arguments"]["move"]))
+            .collect();
+        let (one, three) = (json!(h[0]), json!(h[2]));
+        assert_eq!(
+            told,
+            [
+                (&one, &json!(false)),
+                (&one, &json!(true)),
+                (&three, &json!(false)),
+                (&three, &json!(true))
+            ]
+        );
+        let (_, v) = call(&app, "GET", "/api/catalog", None).await;
+        let rows = v["held"].as_array().unwrap();
+        let held = |hash: &str| rows.iter().find(|r| r["hash"] == hash).unwrap().clone();
+        assert_eq!(held(&h[0])["path"], "/Volumes/Touch/films/mac-1.mkv");
+        assert_eq!(held(&h[0])["volume_id"], touch);
+        assert_eq!(held(&h[1])["path"], "/dl/mac-2.mkv");
+    }
+
+    #[tokio::test]
+    async fn a_scan_right_after_a_move_does_not_undo_it() {
+        let (fake, client) = transmission::testing::start().await;
+        let (_app, state, _dir, h) = twice_app(client, &fake, &TWO_DRIVES).await;
+        let mut store = state.store.lock().await;
+        let at = |store: &crate::store::Store| {
+            let held = store.catalog().unwrap().held;
+            let one = held.into_iter().find(|t| t.hash == h[0]).unwrap();
+            (one.path.unwrap(), one.state)
+        };
+        let touch = (store.catalog().unwrap().volumes.iter())
+            .find(|v| v.name == "Touch")
+            .unwrap()
+            .id;
+        store.note_shared(&h[0], 0, (&h[1], 0), 5).unwrap();
+        let shared = |store: &crate::store::Store| {
+            let held = store.catalog().unwrap().held;
+            held.iter().map(|t| t.shared_bytes).sum::<u64>()
+        };
+        assert_eq!(shared(&store), 2 * BIG);
+        store
+            .note_moved(&h[0], touch, "/Volumes/Touch/films", 1000)
+            .unwrap();
+        assert_eq!(shared(&store), 0);
+        let found = crate::catalog::State::Found;
+        let new = ("/Volumes/Touch/films/mac-1.mkv".to_string(), found);
+        assert_eq!(at(&store), new);
+        // The client's record still names the old place, where nothing is any more.
+        let old = crate::catalog::TorrentSeen {
+            hash: h[0].clone(),
+            mount: "/".into(),
+            path: "/dl/mac-1.mkv".into(),
+            complete: true,
+            unfinished: Some(vec![]),
+            missing: Some(vec![0]),
+            ..Default::default()
+        };
+        let drive = |mount: &str| crate::catalog::VolumeSeen {
+            mount: mount.into(),
+            name: mount.into(),
+            connected: true,
+            ..Default::default()
+        };
+        let report = Report {
+            volumes: vec![drive("/")],
+            torrents: vec![old],
+            unread: vec![],
+        };
+        store.apply_report(&report, 1060).unwrap();
+        assert_eq!(at(&store), new);
+        // A drive the scan did not see is no longer there.
+        let volumes = store.catalog().unwrap().volumes;
+        assert!(volumes.iter().all(|v| v.connected == (v.mount == "/")));
+        // Long after, the client's record is right.
+        store.apply_report(&report, 1000 + 900).unwrap();
+        assert_eq!(at(&store).0, "/dl/mac-1.mkv");
+    }
+
+    #[tokio::test]
+    async fn renames_within_a_drive_and_keeps_both_when_the_client_refuses() {
+        let (fake, client) = transmission::testing::start().await;
+        let (app, state, _dir, h) = twice_app(client, &fake, &TWO_DRIVES).await;
+        let jobs = helper_saying(&app, |job| match job["work"]["kind"].as_str().unwrap() {
+            "carry" if job["work"]["mount"] == "/" => json!({ "kind": "same_drive" }),
+            "carry" => json!({ "kind": "carried", "ticket": 7 }),
+            _ => json!({ "kind": "ok" }),
+        });
+        until("the helper asks for work", async || state.agent.on()).await;
+        let mac = volume_id(&app, "Macintosh HD").await;
+        let asked = json!({ "hashes": [h[0]], "volume_id": mac, "folder": "/keep" });
+        call(&app, "POST", "/api/moves", Some(asked)).await;
+        let v = move_ended(&app).await;
+        assert_eq!(v["run"]["steps"][0]["state"], "done", "{v}");
+        assert_eq!(kinds(&jobs), ["carry", "scan"]);
+        let calls = fake.calls.lock().unwrap().clone();
+        let told = calls.iter().find(|c| c["method"] == "torrent-set-location");
+        assert_eq!(
+            told.unwrap()["arguments"],
+            json!({ "ids": [h[0]], "location": "/keep", "move": true })
+        );
+        // Turned away: the copy goes, the original stays.
+        jobs.lock().unwrap().clear();
+        *fake.refuses.lock().unwrap() = Some("torrent-set-location".into());
+        let touch = volume_id(&app, "Touch").await;
+        let asked = json!({ "hashes": [h[1]], "volume_id": touch, "folder": "/films" });
+        let (st, v) = call(&app, "POST", "/api/moves", Some(asked)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let v = move_ended(&app).await;
+        assert_eq!(v["run"]["steps"][0]["state"], "failed");
+        assert_eq!(kinds(&jobs), ["carry", "carry_in", "carry_back"]);
+    }
+
+    #[tokio::test]
+    async fn keeps_the_original_when_the_client_never_notes_the_move() {
+        let (fake, client) = transmission::testing::start().await;
+        let (app, state, _dir, h) = twice_app(client, &fake, &TWO_DRIVES).await;
+        helper_saying(&app, |job| match job["work"]["kind"].as_str().unwrap() {
+            "carry" => json!({ "kind": "carried", "ticket": 7 }),
+            "carry_off" => json!({ "kind": "not_yet" }),
+            _ => json!({ "kind": "ok" }),
+        });
+        until("the helper asks for work", async || state.agent.on()).await;
+        let touch = volume_id(&app, "Touch").await;
+        let asked = json!({ "hashes": [h[0]], "volume_id": touch, "folder": "/films" });
+        call(&app, "POST", "/api/moves", Some(asked)).await;
+        let v = move_ended(&app).await;
+        let step = &v["run"]["steps"][0];
+        assert_eq!(
+            (&step["state"], &step["original_left"]),
+            (&json!("done"), &json!(true))
+        );
+        let note = step["note"].as_str().unwrap();
+        assert!(note.contains("still at /dl/mac-1.mkv"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn stops_a_copy_in_hand() {
+        let (fake, client) = transmission::testing::start().await;
+        let (app, state, _dir, h) = twice_app(client, &fake, &TWO_DRIVES).await;
+        let touch = volume_id(&app, "Touch").await;
+        let asked = json!({ "hashes": [h[0], h[1]], "volume_id": touch, "folder": "/films" });
+        let next = async || {
+            call(&app, "POST", "/api/agent/next", Some(json!({})))
+                .await
+                .1
+        };
+        // The helper asks, the move starts, and the helper has its first torrent.
+        let (job, _) = tokio::join!(next(), async {
+            until("the helper asks for work", async || state.agent.on()).await;
+            call(&app, "POST", "/api/moves", Some(asked)).await
+        });
+        let beat = json!({ "id": job["job"]["id"], "bytes": 5 });
+        let (_, v) = call(&app, "POST", "/api/agent/beat", Some(beat.clone())).await;
+        assert_eq!(v, json!({ "heard": true, "stop": false }));
+        let (_, v) = call(&app, "GET", "/api/moves", None).await;
+        assert_eq!(v["run"]["read_bytes"], 5);
+        call(
+            &app,
+            "POST",
+            "/api/moves/stop",
+            Some(json!({ "now": false })),
+        )
+        .await;
+        let (_, v) = call(&app, "POST", "/api/agent/beat", Some(beat.clone())).await;
+        assert_eq!(v["stop"], false);
+        call(
+            &app,
+            "POST",
+            "/api/moves/stop",
+            Some(json!({ "now": true })),
+        )
+        .await;
+        let (_, v) = call(&app, "POST", "/api/agent/beat", Some(beat.clone())).await;
+        assert_eq!(v["stop"], true);
+        let said = json!({ "id": job["job"]["id"],
+            "done": { "kind": "failed", "error": "you stopped it" } });
+        call(&app, "POST", "/api/agent/done", Some(said)).await;
+        let v = move_ended(&app).await;
+        let steps = &v["run"]["steps"];
+        assert_eq!(
+            steps[0]["note"],
+            "You stopped it. The original is untouched."
+        );
+        assert_eq!(steps[1]["state"], "skipped");
+        // Nobody waits for that job any more: a helper still at it gives up.
+        let (_, v) = call(&app, "POST", "/api/agent/beat", Some(beat)).await;
+        assert_eq!(v, json!({ "heard": false, "stop": true }));
     }
 
     #[tokio::test]

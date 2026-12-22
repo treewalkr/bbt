@@ -237,6 +237,86 @@ pub(crate) fn saved_in(torrents: &[ClientTorrent], hash: &str) -> Option<PathBuf
     Some(t.resume.as_ref()?.folder.clone())
 }
 
+/// Whether the client has the torrent with this info-hash.
+pub(crate) fn has(torrents: &[ClientTorrent], hash: &str) -> bool {
+    torrents.iter().any(|t| t.meta.info_hash == hash)
+}
+
+/// Where the client keeps a torrent it has finished, and its files.
+pub(crate) struct Kept {
+    pub folder: PathBuf,
+    pub files: Vec<KeptFile>,
+}
+
+pub(crate) struct KeptFile {
+    /// Its path under the folder.
+    pub rel: PathBuf,
+    pub length: u64,
+    /// You chose it, and it holds something: it has to be there.
+    pub needed: bool,
+}
+
+/// Every file of a torrent the client has finished what it was asked for of. The error
+/// says why not, in words that can end a sentence.
+pub(crate) fn kept_files(torrents: &[ClientTorrent], hash: &str) -> Result<Kept> {
+    let Some(t) = torrents.iter().find(|t| t.meta.info_hash == hash) else {
+        bail!("Transmission no longer has this torrent");
+    };
+    let Some(resume) = &t.resume else {
+        bail!("Transmission's record of this torrent can't be read");
+    };
+    let Some(left) = unfinished(&t.meta, &resume.have) else {
+        bail!("Transmission's record doesn't say what it has finished");
+    };
+    let wanted = |idx: u32| !resume.unwanted.contains(&idx);
+    if left.iter().any(|idx| wanted(*idx)) {
+        bail!("Transmission has not finished it");
+    }
+    let mut files = Vec::new();
+    for (idx, file) in t.meta.files.iter().enumerate() {
+        let rel = PathBuf::from(resume.files.get(idx).unwrap_or(&file.path));
+        let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
+        if !plain || rel.as_os_str().is_empty() {
+            bail!("{} is not a place inside its folder", rel.display());
+        }
+        files.push(KeptFile {
+            rel,
+            length: file.length,
+            needed: wanted(idx as u32) && !file.pad && file.length > 0,
+        });
+    }
+    Ok(Kept {
+        folder: tidy(&resume.folder),
+        files,
+    })
+}
+
+/// The name of another torrent the client keeps a file of in one of these places.
+pub(crate) fn also_uses(
+    torrents: &[ClientTorrent],
+    hash: &str,
+    place: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let uses = |t: &&ClientTorrent| {
+        let Some(resume) = t.resume.as_ref().filter(|_| t.meta.info_hash != hash) else {
+            return false;
+        };
+        (0..t.meta.files.len()).any(|idx| place(&tidy(&kept_at(t, resume, idx))))
+    };
+    torrents.iter().find(uses).map(|t| t.meta.name.clone())
+}
+
+/// Whether `path` is on the drive at `mount`, and that drive is there now.
+pub(crate) fn on_drive(path: &Path, mount: &Path) -> bool {
+    let place = place_of(path, &drive_parents());
+    place.connected && place.mount == mount
+}
+
+#[cfg(test)]
+pub(crate) fn mount_of(path: &Path) -> PathBuf {
+    place_of(path, &drive_parents()).mount
+}
+
 /// The drive a path is on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {
@@ -256,7 +336,7 @@ fn drive_parents() -> Vec<PathBuf> {
 }
 
 /// `path` with `.` and `..` worked out by name, without asking the disk.
-fn tidy(path: &Path) -> PathBuf {
+pub(crate) fn tidy(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -371,6 +451,42 @@ fn describe(volume: &mut VolumeSeen, xml: &str) {
     volume.free_bytes = number("APFSContainerFree").or_else(|| number("FreeSpace"));
 }
 
+/// What the Mac says of the drive at `mount`.
+fn diskutil(mount: &Path) -> Option<String> {
+    let asked = Command::new("diskutil")
+        .args(["info", "-plist"])
+        .arg(mount)
+        .output();
+    Some(String::from_utf8_lossy(&asked.ok()?.stdout).into_owned())
+}
+
+/// Drives that are there and hold no torrent yet, bar those in `known`: one could be
+/// moved there. Not disk images, and not drives this Mac can't write to.
+fn empty_drives(parents: &[PathBuf], known: &[VolumeSeen]) -> Vec<VolumeSeen> {
+    let mut mounts = vec![PathBuf::from("/")];
+    for parent in parents {
+        let entries = std::fs::read_dir(parent).into_iter().flatten().flatten();
+        // The startup disk is a link here.
+        let folders = entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+        mounts.extend(folders.map(|e| e.path()));
+    }
+    let hidden = |p: &Path| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+        name.is_some_and(|n| n.starts_with('.'))
+    };
+    (mounts.into_iter())
+        .filter(|m| !hidden(m) && !known.iter().any(|v| Path::new(&v.mount) == m))
+        .map(|m| place_of(&m, parents))
+        .filter(|place| place.connected)
+        .filter(|place| {
+            let said = diskutil(&place.mount);
+            said.is_none_or(|xml| plist(&xml, "BusProtocol") != Some("Disk Image"))
+        })
+        .map(|place| volume(&place))
+        .filter(|v| v.writable == Some(true))
+        .collect()
+}
+
 /// A drive as it is now. Its details come from `diskutil`, so only on a Mac.
 fn volume(place: &Place) -> VolumeSeen {
     let mount = place.mount.to_string_lossy().into_owned();
@@ -390,11 +506,7 @@ fn volume(place: &Place) -> VolumeSeen {
         let data = Path::new("/System/Volumes/Data");
         let startup = place.mount == Path::new("/") && data.is_dir();
         let ask = if startup { data } else { &place.mount };
-        let asked = Command::new("diskutil")
-            .args(["info", "-plist"])
-            .arg(ask)
-            .output();
-        if let Ok(out) = asked.as_ref().map(|o| String::from_utf8_lossy(&o.stdout)) {
+        if let Some(out) = diskutil(ask) {
             describe(&mut volume, &out);
         }
         if let Some(plain) = volume.name.strip_suffix(" - Data").filter(|_| startup) {
@@ -556,7 +668,9 @@ pub(crate) async fn send(request: reqwest::RequestBuilder, server: &str) -> Resu
 
 pub async fn run(opts: &Options) -> Result<()> {
     let (torrents, unreadable) = read_client(&opts.client_dir)?;
-    let report = build_report(&torrents, &drive_parents());
+    let mut report = build_report(&torrents, &drive_parents());
+    let empty = empty_drives(&drive_parents(), &report.volumes);
+    report.volumes.extend(empty);
     println!(
         "{} torrents in {}",
         torrents.len(),

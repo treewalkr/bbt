@@ -103,6 +103,14 @@ pub struct Doing {
     pub wanted: Vec<bool>,
 }
 
+impl Doing {
+    pub fn checking(&self) -> bool {
+        self.doing == CHECKING
+    }
+}
+
+const CHECKING: &str = "checking its files";
+
 /// The folder new torrents are saved in, and the room left there.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Room {
@@ -148,7 +156,7 @@ pub(crate) fn base64(data: &[u8]) -> String {
 fn doing(status: u64) -> &'static str {
     match status {
         0 => "paused",
-        1 | 2 => "checking its files",
+        1 | 2 => CHECKING,
         3 => "waiting to download",
         4 => "downloading",
         5 => "waiting to seed",
@@ -382,6 +390,13 @@ impl Transmission {
             .map(drop)
     }
 
+    /// Tell the client a torrent is saved in `folder` now. `rename`: have it move the
+    /// files there itself. bbt asks that only within one drive, or when they are there.
+    pub async fn relocate(&self, hash: &str, folder: &str, rename: bool) -> Result<()> {
+        let arguments = json!({ "ids": [hash], "location": folder, "move": rename });
+        self.call("torrent-set-location", arguments).await.map(drop)
+    }
+
     /// Have the client forget a torrent. What is on disk stays.
     pub async fn forget(&self, hash: &str) -> Result<()> {
         let arguments = json!({ "ids": [hash], "delete-local-data": false });
@@ -449,6 +464,8 @@ pub(crate) mod testing {
         pub starts: std::sync::atomic::AtomicBool,
         /// Whether each file of every torrent it has is asked for. Empty: one file, asked for.
         pub wanted: Mutex<Vec<bool>>,
+        /// Where it was told each torrent is; the rest are in `/dl`.
+        pub places: Mutex<std::collections::HashMap<String, String>>,
         /// Turn away calls of this name.
         pub refuses: Mutex<Option<String>>,
     }
@@ -495,11 +512,13 @@ pub(crate) mod testing {
                 if wanted.is_empty() {
                     wanted.push(true);
                 }
+                let places = fake.places.lock().unwrap().clone();
                 let torrents: Vec<Value> = (asked.iter())
                     .filter_map(Value::as_str)
                     .filter(|id| has.iter().any(|h| h == id) || fake.added.load(Relaxed))
                     .map(|id| {
-                        json!({ "hashString": id, "name": "Kept", "downloadDir": "/dl", "status": 6,
+                        json!({ "hashString": id, "name": "Kept",
+                            "downloadDir": places.get(id).map_or("/dl", String::as_str), "status": 6,
                             "percentDone": 0.5, "addedDate": 77, "uploadedEver": 9000,
                             "wanted": wanted, "files": fake.files.lock().unwrap().clone() })
                     })
@@ -509,6 +528,13 @@ pub(crate) mod testing {
             "torrent-remove" => {
                 let gone = call["arguments"]["ids"][0].as_str().unwrap_or_default();
                 fake.has.lock().unwrap().retain(|h| h != gone);
+                json!({})
+            }
+            "torrent-set-location" => {
+                let told = &call["arguments"];
+                let word = |v: &Value| v.as_str().unwrap_or_default().to_string();
+                let mut places = fake.places.lock().unwrap();
+                places.insert(word(&told["ids"][0]), word(&told["location"]));
                 json!({})
             }
             "torrent-verify" | "torrent-start" | "torrent-set" => json!({}),

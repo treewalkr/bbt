@@ -333,22 +333,22 @@ impl Runs {
 }
 
 /// How long bbt waits for the helper to say it is still reading.
-const READ_WAIT: Duration = if cfg!(test) {
+pub(crate) const READ_WAIT: Duration = if cfg!(test) {
     Duration::from_millis(400)
 } else {
     Duration::from_secs(90)
 };
 /// How long it waits for the helper to share or remove a file, or to look at the disks.
-const ACT_WAIT: Duration = if cfg!(test) {
+pub(crate) const ACT_WAIT: Duration = if cfg!(test) {
     Duration::from_millis(400)
 } else {
     Duration::from_secs(180)
 };
 
-const HELPER_GONE: &str = "bbt's helper stopped answering.";
+pub(crate) const HELPER_GONE: &str = "bbt's helper stopped answering.";
 
 /// A reason as a sentence of its own.
-fn sentence(why: &str) -> String {
+pub(crate) fn sentence(why: &str) -> String {
     let why = why.trim().trim_end_matches('.');
     let mut letters = why.chars();
     match letters.next() {

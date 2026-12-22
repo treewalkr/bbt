@@ -137,6 +137,8 @@ pub struct Held {
     pub name: String,
     /// The files you chose: unwanted files are not counted.
     pub size_bytes: u64,
+    /// How much of it shares its room with another torrent's file on the same drive.
+    pub shared_bytes: u64,
     pub files: u32,
     /// The torrent in bbt's lists this is, when bbt could tell.
     pub torrent_id: Option<u64>,
@@ -272,6 +274,10 @@ fn size_matches(listed: u64, real: u64) -> bool {
     listed.abs_diff(real) <= (listed / 166).max(1 << 20)
 }
 
+/// The client writes its records every six minutes: a torrent moved longer ago than
+/// this is where its record says.
+const MOVE_NOTED_AFTER: i64 = 15 * 60;
+
 impl Store {
     /// The info-hash of every torrent bbt holds the .torrent file of.
     pub fn held_hashes(&self) -> Result<Vec<String>> {
@@ -362,6 +368,29 @@ impl Store {
             })?;
             volumes.insert(&v.mount, id);
         }
+        // A drive the scan did not see is not there now.
+        tx.execute(
+            "UPDATE volumes SET connected = 0
+             WHERE mount NOT IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(
+                &(report.volumes.iter().map(|v| &v.mount)).collect::<Vec<_>>(),
+            )?],
+        )?;
+        // Torrents bbt moved a moment ago, which the client's record may still have at
+        // the old place.
+        let mut moved: HashMap<String, (String, i64, String)> = HashMap::new();
+        {
+            tx.execute(
+                "DELETE FROM moved_torrents WHERE moved_at <= ?1",
+                [now - MOVE_NOTED_AFTER],
+            )?;
+            let mut stmt =
+                tx.prepare("SELECT hash, old_path, volume_id, path FROM moved_torrents")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                moved.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?));
+            }
+        }
         // Files bbt removed itself. The client is told to stop wanting each, and writes
         // that down in its own time: until then its record still says "wanted".
         let mut removed: HashMap<String, Vec<u32>> = HashMap::new();
@@ -429,14 +458,13 @@ impl Store {
                         unwanted.execute(params![t.hash, idx])?;
                     }
                 }
+                let stale = moved.get(&t.hash).filter(|(old, ..)| *old == t.path);
+                let (volume, path) = match stale {
+                    Some((_, volume, path)) => (Some(volume), path),
+                    None => (volumes.get(t.mount.as_str()), &t.path),
+                };
                 let known = seen.execute(params![
-                    t.hash,
-                    volumes.get(t.mount.as_str()),
-                    t.path,
-                    t.added_at,
-                    t.done_at,
-                    t.complete,
-                    now
+                    t.hash, volume, path, t.added_at, t.done_at, t.complete, now
                 ])?;
                 if known == 0 {
                     applied.unknown += 1;
@@ -447,7 +475,8 @@ impl Store {
                 for idx in t.unfinished.iter().flatten() {
                     unfinished.execute(params![t.hash, idx])?;
                 }
-                if let Some(gone) = &t.missing {
+                // It looked in the old place: that says nothing of the new one.
+                if let Some(gone) = t.missing.as_ref().filter(|_| stale.is_none()) {
                     all_found.execute([&t.hash])?;
                     for idx in gone {
                         missing.execute(params![t.hash, idx])?;
@@ -616,6 +645,38 @@ impl Store {
         Ok(())
     }
 
+    /// Note that the client saves a torrent in `folder`, on another drive or not, from
+    /// now on.
+    pub fn note_moved(&mut self, hash: &str, volume_id: i64, folder: &str, now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let (old, from): (String, Option<i64>) = tx.query_row(
+            "SELECT path, volume_id FROM held WHERE hash = ?1 AND path IS NOT NULL",
+            [hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let top = std::path::Path::new(&old).file_name().unwrap_or_default();
+        let path = std::path::Path::new(folder).join(top);
+        let path = path.to_string_lossy();
+        tx.execute(
+            "INSERT OR REPLACE INTO moved_torrents (hash, old_path, volume_id, path, moved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![hash, old, volume_id, path, now],
+        )?;
+        tx.execute(
+            "UPDATE held SET volume_id = ?2, path = ?3 WHERE hash = ?1",
+            params![hash, volume_id, path],
+        )?;
+        if from != Some(volume_id) {
+            // A copy on another drive shares its room with nothing.
+            tx.execute(
+                "DELETE FROM shared_files WHERE hash = ?1 OR of_hash = ?1",
+                [hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Note that bbt removed a file from disk, and told the client to stop wanting it.
     /// `gone`: it was the last file the torrent held, and the client was told to
     /// forget the torrent. It stays in the catalog, without a place.
@@ -668,14 +729,43 @@ impl Store {
         Ok(())
     }
 
+    /// Forget what scans found: the drives, where torrents are, and every torrent known
+    /// only from a scan. A torrent downloaded through bbt stays, without a place. What
+    /// bbt learned or did itself stays too, for the next scan to go with: files that
+    /// share their space, files that differ, and files it removed. Returns how many
+    /// torrents were forgotten.
+    pub fn forget_scans(&mut self) -> Result<u32> {
+        let tx = self.conn.transaction()?;
+        const SCANNED: &str = "linked_by IS NOT 'download'";
+        tx.execute(
+            &format!(
+                "DELETE FROM held_files WHERE hash IN (SELECT hash FROM held WHERE {SCANNED})"
+            ),
+            [],
+        )?;
+        let gone = tx.execute(&format!("DELETE FROM held WHERE {SCANNED}"), [])?;
+        tx.execute_batch(
+            "UPDATE held SET in_client = 0, volume_id = NULL, path = NULL, added_at = NULL,
+                done_at = NULL, complete = 0, wanted_files = NULL, wanted_bytes = NULL,
+                found_files = NULL, found_bytes = NULL, checked_at = NULL, scanned_at = NULL;
+             UPDATE held_files SET wanted = 1, on_disk = NULL, done = NULL;
+             DELETE FROM moved_torrents;
+             DELETE FROM volumes;
+             DELETE FROM kv WHERE key = 'catalog_scanned_at';",
+        )?;
+        tx.commit()?;
+        Ok(gone as u32)
+    }
+
     /// Files bbt removed from torrents the client still has, which no scan has yet found
     /// the client's own record to say "not wanted" of.
     pub fn removed_unnoted(&self) -> Result<Vec<(String, u32)>> {
         Ok(self
             .conn
             .prepare(
-                "SELECT r.hash, r.idx FROM removed_files r JOIN held h ON h.hash = r.hash
-                 WHERE h.in_client ORDER BY r.hash, r.idx",
+                // Whether or not the catalog still knows the torrent: a scan drops those
+                // the client no longer has.
+                "SELECT hash, idx FROM removed_files ORDER BY hash, idx",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
@@ -736,7 +826,14 @@ impl Store {
             .prepare(
                 "SELECT hash, name, COALESCE(wanted_bytes, size_bytes), COALESCE(wanted_files, files),
                         torrent_id, in_client, complete, volume_id, path, wanted_files, found_files,
-                        added_at, checked_at
+                        added_at, checked_at,
+                        (SELECT COALESCE(SUM(f.size_bytes), 0) FROM held_files f
+                         WHERE f.hash = held.hash AND EXISTS (
+                            SELECT 1 FROM shared_files s JOIN held o
+                              ON o.hash = CASE s.hash WHEN f.hash THEN s.of_hash ELSE s.hash END
+                            WHERE ((s.hash = f.hash AND s.idx = f.idx)
+                                OR (s.of_hash = f.hash AND s.of_idx = f.idx))
+                              AND o.in_client AND o.volume_id = held.volume_id))
                  FROM held ORDER BY COALESCE(added_at, saved_at) DESC, hash",
             )?
             .query_map([], |r| {
@@ -753,6 +850,7 @@ impl Store {
                     state: State::of(r.get(9)?, r.get(10)?),
                     added_at: r.get(11)?,
                     checked_at: r.get(12)?,
+                    shared_bytes: r.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
