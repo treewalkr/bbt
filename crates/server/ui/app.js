@@ -2848,7 +2848,7 @@ if (location.hash === "#sync") openSyncPage();
 
 /* ===== disks: where your torrents are =====
    Filled by `bbt-server scan`, run on the machine that has the disks. bbt itself sees none. */
-const DK = {data: null, q: "", vol: "", state: ""};
+const DK = {data: null, q: "", vol: "", state: "", sort: "new"};
 const DK_SHOW = 100;
 const fmtBytes = b => b >= 1099511627776 ? (b / 1099511627776).toFixed(2) + " TB" : b && b < 1048576 ? Math.max(1, Math.round(b / 1024)) + " KB" : fmtSize(b);
 const DK_FILTERS = {found:"On disk", gaps:"Missing or unfinished", unchecked:"Not looked for yet", gone:"Not in Transmission"};
@@ -2867,7 +2867,7 @@ function dkStatus(h) {
 function dkDrives(d) {
   const sum = d.held.reduce((n, h) => n + h.size_bytes, 0), tied = d.held.filter(h => h.torrent_id).length;
   return `<section class="sp-card"><h4>Drives</h4><div class="rr-wrap"><table class="sp-log"><thead><tr><th>Drive</th><th>Format</th><th class="n">Torrents</th><th class="n">Their size</th><th class="n">Free</th><th>Seen</th></tr></thead><tbody>
-    ${d.volumes.map(v => `<tr class="${v.connected ? "" : "bad"}"><td title="${esc(v.mount)}">${esc(v.name)}</td><td>${v.fs ? esc(v.fs) + (v.writable === false ? ", read-only" : "") : "—"}</td><td class="n">${v.torrents}</td><td class="n">${fmtBytes(v.bytes)}</td><td class="n">${v.free_bytes != null && v.total_bytes ? `${fmtBytes(v.free_bytes)} of ${fmtBytes(v.total_bytes)}` : "—"}</td><td>${v.connected ? "Connected" : v.seen_at ? `Last connected ${fmtWhen(v.seen_at)}` : "Not connected during a scan yet"}</td></tr>`).join("")}
+    ${d.volumes.filter(v => v.connected || v.torrents).map(v => `<tr class="${v.connected ? "" : "bad"}"><td title="${esc(v.mount)}">${esc(v.name)}</td><td>${v.fs ? esc(v.fs) + (v.writable === false ? ", read-only" : "") : "—"}</td><td class="n">${v.torrents}</td><td class="n">${fmtBytes(v.bytes)}</td><td class="n">${v.free_bytes != null && v.total_bytes ? `${fmtBytes(v.free_bytes)} of ${fmtBytes(v.total_bytes)}` : "—"}</td><td>${v.connected ? "Connected" : v.seen_at ? `Last connected ${fmtWhen(v.seen_at)}` : "Not connected during a scan yet"}</td></tr>`).join("")}
     </tbody></table></div>
     <p class="hint">${plural(d.held.length, "torrent")}, ${fmtBytes(sum)} chosen to download; ${tied} tied to a torrent in bbt's lists. Sizes leave out files you deselected. A drive that was not connected keeps what bbt last knew about it.</p></section>`;
 }
@@ -3042,14 +3042,17 @@ function twHTML() {
     ${d.group_count > d.groups.length ? `<p class="hint">and ${d.group_count - d.groups.length} smaller ones</p>` : ""}
     ${twPlan()}</section>`;
 }
+function renderDkActs() {
+  const on = TW.data?.agent.on, scans = DK.data?.scanned_at || DK.data?.volumes.length;
+  $("#dkActs").innerHTML = (scans ? `<button type="button" id="dkForget" ${TW.looking || twRunning() || mvRunning() ? "disabled" : ""}>Clear scan results</button> ` : "") + (on ? `<button type="button" data-tw="look" ${TW.looking || twRunning() ? "disabled" : ""}>${TW.looking ? "Looking…" : "Look again"}</button>` : "");
+}
 // Redraw the list alone, keeping the choice that had the keyboard.
 function renderTwice() {
   const box = $("#twBox"); if (!box) return;
   const a = document.activeElement, key = a?.dataset?.g ? `[name="${a.name}"][value="${a.value}"]` : a?.dataset?.tw ? `[data-tw="${a.dataset.tw}"]` : null;
   box.innerHTML = twHTML();
   if (key && box.contains(a) === false) box.querySelector(key)?.focus({preventScroll: true});
-  const on = TW.data?.agent.on;
-  $("#dkActs").innerHTML = on ? `<button type="button" data-tw="look" ${TW.looking || twRunning() ? "disabled" : ""}>${TW.looking ? "Looking…" : "Look again"}</button>` : "";
+  renderDkActs();
 }
 function twAskHTML() {
   const t = twTally(), rm = t.remove.length, sh = t.share.length;
@@ -3097,62 +3100,268 @@ async function twAct(act) {
     if ($("#twAsk").open) $("#twAsk").innerHTML = twAskHTML();
   }
 }
+/* ===== your torrents: find them, and move them to another drive or folder =====
+   /api/moves says of each torrent what Transmission does with it and why it can't be moved, if
+   it can't. A move copies, reads the copy back, tells Transmission, and only then removes the
+   original. */
+const MV = {data: null, error: null, torrents: {}, sel: new Set(), last: null, dest: "", folder: "", typing: false, trash: false, timer: 0, sending: false, stopping: false, askError: null, hidden: null};
+const MV_GO = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>`;
+const MV_WAIT = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>`;
+const DK_SORTS = {new: "Newest first", old: "Oldest first", big: "Biggest first"};
+const mvRunning = () => !!MV.data?.run?.running;
+// Why nothing at all can be moved now.
+function mvCant() {
+  if (MV.error) return ["Moving isn't available", MV.error];
+  if (!MV.data.transmission.on) return ["bbt can't reach Transmission, so nothing can be moved", "Set TRANSMISSION_RPC_URL in .env: bbt has to tell it where the files went."];
+  if (MV.data.transmission.error) return ["Transmission isn't answering, so nothing can be moved", MV.data.transmission.error];
+  return null;
+}
+const mvOff = () => !MV.data || mvRunning() || twRunning() || !MV.data.agent.on || !!mvCant();
+const mvWhy = h => (MV.torrents[h.hash] ?? {why: "Not known yet"}).why;
+const mvDoing = h => { const d = MV.torrents[h.hash]?.doing; return d ? d[0].toUpperCase() + d.slice(1) : dkStatus(h)[1]; };
+const mvFolderOf = h => { const at = dkInside(h.path ?? "", dkVol(h.volume_id)); return at.slice(0, at.lastIndexOf("/")) || "/"; };
+// The folders a drive's torrents are in, the most used first.
+function mvFolders(id) {
+  const n = new Map();
+  for (const h of DK.data.held) if (h.volume_id === id && h.path) n.set(mvFolderOf(h), (n.get(mvFolderOf(h)) ?? 0) + 1);
+  return [...n].sort((a, b) => b[1] - a[1]).map(([f]) => f);
+}
+const mvDestWhy = v => !v.connected ? "not connected" : v.writable === false ? "read-only" : null;
+const mvTidy = f => f.trim().replace(/(.)\/+$/, "$1");
+function mvTally() {
+  const picked = DK.data.held.filter(h => MV.sel.has(h.hash) && !mvWhy(h)), to = dkVol(+MV.dest), folder = mvTidy(MV.folder);
+  const go = to ? picked.filter(h => h.volume_id !== to.id || mvFolderOf(h) !== folder) : picked;
+  const cross = to ? go.filter(h => h.volume_id !== to.id) : [], need = twSum(cross), frees = new Map();
+  for (const h of cross) { const d = dkVol(h.volume_id).name; frees.set(d, (frees.get(d) ?? 0) + h.size_bytes - h.shared_bytes); }
+  return {picked, go, cross, need, frees, to, folder, there: picked.length - go.length, left: to?.free_bytes == null ? null : to.free_bytes - need};
+}
+function dkHits() {
+  const q = DK.q.trim().toLowerCase(), when = h => h.added_at ?? 0;
+  return DK.data.held.filter(h => (!q || h.name.toLowerCase().includes(q) || (h.path ?? "").toLowerCase().includes(q)) && (!DK.vol || h.volume_id === +DK.vol) && (!DK.state || dkStatus(h)[0] === DK.state))
+    .sort((a, b) => DK.sort === "big" ? b.size_bytes - a.size_bytes : DK.sort === "old" ? when(a) - when(b) : when(b) - when(a));
+}
 function dkRows() {
-  const q = DK.q.trim().toLowerCase();
-  const hits = DK.data.held.filter(h => (!q || h.name.toLowerCase().includes(q) || (h.path ?? "").toLowerCase().includes(q)) && (!DK.vol || h.volume_id === +DK.vol) && (!DK.state || dkStatus(h)[0] === DK.state));
+  const hits = dkHits(), rows = hits.slice(0, DK_SHOW), off = mvOff();
   if (!hits.length) return `<p class="hint">No torrent fits.</p>`;
-  return `<div class="rr-wrap"><table class="sp-log"><thead><tr><th>Torrent</th><th class="n">Size</th><th>Where</th><th>State</th></tr></thead><tbody>
-    ${hits.slice(0, DK_SHOW).map(h => { const v = dkVol(h.volume_id), [k, label] = dkStatus(h); return `<tr class="${k === "found" ? "" : "bad"}"><td class="dk-name">${esc(h.name)}</td><td class="n">${fmtBytes(h.size_bytes)}</td><td class="dk-name" title="${esc(h.path ?? "")}">${v ? `<b>${esc(v.name)}</b> ` : ""}${esc(h.path ? dkInside(h.path, v) : "Not placed yet")}</td><td title="${h.checked_at ? `Looked for ${fmtWhen(h.checked_at)}` : "Never looked for"}">${label}</td></tr>`; }).join("")}
-    </tbody></table></div>${hits.length > DK_SHOW ? `<p class="hint">Showing ${DK_SHOW} of ${hits.length}. Search to narrow it down.</p>` : `<p class="hint">${plural(hits.length, "torrent")}</p>`}`;
+  const can = rows.filter(h => !mvWhy(h)), all = can.length > 0 && can.every(h => MV.sel.has(h.hash));
+  return `<label class="mv-row head"><input type="checkbox" id="mvAll" ${all ? "checked" : ""} ${off || !can.length ? "disabled" : ""}><span>Select the ${can.length} here that can move</span><span class="sz">Size</span><span class="st">State</span></label>
+    ${rows.map(h => { const v = dkVol(h.volume_id), why = MV.data && !mvRunning() ? mvWhy(h) : null, sel = MV.sel.has(h.hash) && !why, bad = dkStatus(h)[0] !== "found";
+      return `<label class="mv-row${why ? " no" : ""}${sel ? " on" : ""}"><input type="checkbox" data-mv-t="${h.hash}" ${sel ? "checked" : ""} ${why || off ? "disabled" : ""}><span class="nm"><span class="dk-name">${esc(h.name)}</span><small title="${esc(h.path ?? "")}">${v ? `<b>${esc(v.name)}</b> ` : ""}<span class="dk-name">${h.path ? esc(mvFolderOf(h)) : "Not placed yet"}</span></small></span><span class="sz">${fmtBytes(h.size_bytes)}</span><span class="st" title="${h.checked_at ? `Looked for ${fmtWhen(h.checked_at)}` : "Never looked for"}">${esc(why ?? (bad ? dkStatus(h)[1] : mvDoing(h)))}</span></label>`; }).join("")}
+    <p class="hint">${hits.length > DK_SHOW ? `Showing ${DK_SHOW} of ${hits.length}. Search to narrow it down.` : plural(hits.length, "torrent")}</p>`;
+}
+function mvRunHead(run) {
+  const done = run.steps.filter(s => s.state === "done");
+  if (!run.running) return done.length ? `Moved ${plural(done.length, "torrent")}, ${fmtBytes(twSum(done))}` : "Nothing was moved";
+  if (run.at < run.steps.length) return `Moving ${run.at + 1} of ${run.steps.length}`;
+  return run.steps.some(s => s.state === "settling") ? "Waiting to remove the originals" : "Looking at the disks again…";
+}
+function mvStep(run, s, i) {
+  const seeds = MV.torrents[s.hash]?.doing === "seeding", from = esc(s.from_drive), to = esc(run.to.drive), read = i === run.at ? run.read_bytes : 0;
+  let icon = MV_WAIT, cls = "", text = "Waiting its turn.";
+  const bar = n => `<span class="tw-prog" role="status"><i style="--p:${(Math.min(1, n / Math.max(1, s.size_bytes)) * 100).toFixed(1)}%"></i></span>`;
+  if (s.state === "copying") {
+    icon = MV_GO; cls = "busy";
+    const back = read > s.size_bytes, n = Math.min(s.size_bytes, back ? read - s.size_bytes : read);
+    text = s.same_drive ? "Moving it to the other folder." : `${bar(n)}${back ? "Reading the copy back and comparing it" : `Copying to ${to}`}: ${fmtBytes(n)} of ${fmtBytes(s.size_bytes)}.${seeds ? ` Still seeding from ${from}.` : ""}`;
+  } else if (s.state === "switching") { icon = MV_GO; cls = "busy"; text = "Telling Transmission the new place."; }
+  else if (s.state === "settling") { icon = TW_OK; cls = "done"; text = `${seeds ? "Seeding from" : "Now on"} ${to}. The original goes once Transmission has written that down, within about 6 minutes.`; }
+  else if (s.state === "done" && s.original_left) { icon = CK_ICON; cls = "no"; text = `Moved to ${to}, but the original stayed. ${esc(s.note)} You can remove it yourself.`; }
+  else if (s.state === "done") { icon = TW_OK; cls = "done"; text = `${seeds ? "Seeding from" : "Now on"} ${to}.${s.same_drive ? "" : run.trash ? ` The original is in the Trash on ${from}.` : ` ${fmtBytes(s.frees_bytes)} freed on ${from}.`}`; }
+  else if (s.state === "failed") { icon = CK_ICON; cls = "no"; text = esc(s.note ?? "It was left where it is."); }
+  else if (s.state === "skipped") text = `Not started. ${esc(s.note ?? "")}`;
+  return `<li class="${cls}">${icon}<span class="dk-name nm">${esc(s.name)}</span><span class="sz">${fmtBytes(s.size_bytes)}</span><span class="sub">${text}</span></li>`;
+}
+function mvRun() {
+  const run = MV.data?.run;
+  if (!run || (!run.running && MV.hidden === run.started_at)) return "";
+  const good = run.steps.every(s => s.state === "done" && !s.original_left), n = st => run.steps.filter(s => s.state === st).length;
+  const rest = run.running ? "You can close this page. The move carries on as long as bbt and its helper run." : [n("failed") && `${n("failed")} not moved`, n("skipped") && `${n("skipped")} not started`].filter(Boolean).join(" · ");
+  return `<div class="tw-note${run.running ? " busy" : good ? "" : " off"}">${run.running ? MV_GO : good ? TW_OK : CK_ICON}<h5 tabindex="-1" id="mvRunHead"><span>${mvRunHead(run)}${run.finished_at ? `<small>${fmtAgo(run.finished_at)}</small>` : ""}</span>${run.running ? "" : `<button type="button" data-mv="hide">Hide</button>`}</h5>
+    ${rest ? `<p class="hint">${rest}</p>` : ""}<ul class="mv-steps">${run.steps.map((s, i) => mvStep(run, s, i)).join("")}</ul></div>`;
+}
+function mvNote() {
+  if (MV.error || mvRunning() || !MV.data) return MV.error ? `<div class="tw-note off">${CK_ICON}<h5>Moving isn't available</h5><p>${esc(MV.error)}</p></div>` : "";
+  if (!MV.data.agent.on) return `<div class="tw-note off">${CK_ICON}<h5>bbt's helper isn't running, so nothing can be moved</h5><p>Start it on the Mac that has Transmission, in bbt's folder:</p><pre>cargo run --release -p bbt-server -- agent</pre></div>`;
+  const cant = mvCant();
+  return cant ? `<div class="tw-note off">${CK_ICON}<h5>${cant[0]}</h5><p>${esc(cant[1])}</p></div>` : "";
+}
+function mvPlan() {
+  const run = MV.data?.run;
+  if (run?.running) {
+    if (run.at >= run.steps.length) return "";
+    return `<div class="tw-plan"><div class="mv-l"><p><b>Moving ${run.at + 1} of ${run.steps.length}.</b> <span class="dk-name">${esc(run.steps[run.at].name)}</span></p><p class="hint">${run.stopping ? "Stopping…" : "Stop now throws away the half-made copy. The original stays as it is."}</p></div>
+      <div class="mv-acts"><button type="button" data-mv="after" ${run.stopping ? "disabled" : ""}>Stop after this one</button><button type="button" data-mv="stop" ${MV.stopping ? "disabled" : ""}>Stop now</button></div></div>`;
+  }
+  if (mvOff()) return "";
+  const t = mvTally(), v = t.to;
+  if (!t.picked.length) return "";
+  let line = "Choose where they go.", ok = false;
+  const short = text => `<span class="mv-short">${text}</span>`;
+  if (v && mvDestWhy(v)) line = short(`${esc(v.name)} is ${mvDestWhy(v)}.`);
+  else if (v && !t.folder.startsWith("/")) line = short(t.folder ? "Start the folder with /." : "Name a folder.");
+  else if (v && !t.go.length) line = "Already there.";
+  else if (v && t.left != null && t.left < 0) line = short(`${esc(v.name)} is ${fmtBytes(-t.left)} short: ${fmtBytes(v.free_bytes)} free, ${fmtBytes(t.need)} needed. Untick some.`);
+  else if (v) {
+    ok = true;
+    line = t.cross.length ? `${t.left != null ? `Leaves ${fmtBytes(t.left)} free on ${esc(v.name)} · ` : ""}frees ${twPerDrive(t.frees)}` : "Same drive: it takes a moment, and nothing is copied.";
+    if (t.there) line += ` · ${t.there} already there`;
+  }
+  const folders = v ? mvFolders(v.id) : [], typing = MV.typing || !folders.length;
+  return `<div class="tw-plan"><div class="mv-l"><div class="mv-to"><b>Move ${plural(t.picked.length, "torrent")}, ${fmtBytes(twSum(t.picked))}, to</b>
+      <select id="mvDest" aria-label="Drive to move to"><option value="">Choose a drive</option>${DK.data.volumes.filter(d => d.connected || d.torrents).map(d => { const no = mvDestWhy(d); return `<option value="${d.id}" ${+MV.dest === d.id ? "selected" : ""} ${no ? "disabled" : ""}>${esc(d.name)}${no ? ` (${no})` : d.free_bytes != null ? `, ${fmtBytes(d.free_bytes)} free` : ""}</option>`; }).join("")}</select>
+      ${!v ? "" : typing ? `<input type="text" id="mvFolder" aria-label="Folder on ${esc(v.name)}" value="${esc(MV.folder)}" placeholder="/folder" spellcheck="false" autocapitalize="off">` : `<select id="mvFolderSel" aria-label="Folder on ${esc(v.name)}">${folders.map(f => `<option value="${esc(f)}" ${MV.folder === f ? "selected" : ""}>${esc(f)}</option>`).join("")}<option value="">Another folder…</option></select>`}</div>
+      <p class="hint">${line}</p></div>
+    <div class="mv-acts"><button type="button" data-mv="none">Clear</button><button type="button" class="primary" data-mv="review" ${ok ? "" : "disabled"}>Review</button></div></div>`;
+}
+function mvAskHTML() {
+  const t = mvTally(), to = esc(t.to.name), shares = t.cross.filter(h => h.shared_bytes), seeds = t.cross.some(h => MV.torrents[h.hash]?.doing === "seeding");
+  return `<h3 id="mvAskTitle">Move ${plural(t.go.length, "torrent")} to ${to}?</h3>
+    <dl class="mv-way"><dt>Into</dt><dd>${to} <span class="dk-name">${esc(t.folder)}</span></dd>${t.cross.length ? `<dt>Copies</dt><dd>${fmtBytes(t.need)}${t.left != null ? `, leaving ${fmtBytes(t.left)} free` : ""}</dd><dt>Frees</dt><dd>${twPerDrive(t.frees)}${MV.trash ? ", once you empty the Trash" : ""}</dd>` : ""}</dl>
+    <h6>${plural(t.go.length, "torrent")}</h6><ul>${t.go.map(h => `<li><span class="dk-name">${esc(h.name)}</span><small>${fmtBytes(h.size_bytes)} · ${plural(h.files, "file")} · from ${esc(dkVol(h.volume_id).name)} <span class="dk-name">${esc(mvFolderOf(h))}</span>${h.volume_id === t.to.id ? " · same drive, nothing is copied" : ""}</small></li>`).join("")}</ul>
+    ${t.cross.length ? `<h6>One torrent after another</h6><ol><li>bbt copies it${seeds ? " while Transmission keeps seeding the original" : ""}.</li><li>It reads the copy back and compares every byte.</li><li>Transmission is told the new place. A paused torrent stays paused.</li><li>Once Transmission has written that down, the original is ${MV.trash ? "put in the Trash" : "deleted"}.</li></ol>
+    ${shares.map(h => `<p class="last"><span class="dk-name">${esc(h.name)}</span> shares ${fmtBytes(h.shared_bytes)} with another torrent on ${esc(dkVol(h.volume_id).name)}. That part takes room on ${to} but frees none, because the other torrent still uses it.</p>`).join("")}
+    <label class="good"><input type="checkbox" id="mvTrash" ${MV.trash ? "checked" : ""}><span>Put the originals in the Trash instead of deleting them. The room comes back when you empty it.</span></label>` : ""}
+    ${MV.askError ? `<p class="ck-err" role="alert">${CK_ICON}<span>${esc(MV.askError)}</span></p>` : ""}
+    <div class="foot"><button type="button" data-mv="close">Not yet</button><button type="button" class="primary" data-mv="go" ${MV.sending ? "disabled" : ""}>${MV.sending ? "Starting…" : `Move ${plural(t.go.length, "torrent")}`}</button></div>`;
+}
+// Redraw the run, the list and the bar, not the search box, and keep the keyboard's place.
+function renderMoves() {
+  if (!$("#mvRun")) return;
+  const a = document.activeElement, key = a?.dataset?.mvT ? `[data-mv-t="${a.dataset.mvT}"]` : a?.dataset?.mv ? `[data-mv="${a.dataset.mv}"]` : a?.id?.startsWith("mv") ? "#" + a.id : null, at = a?.id === "mvFolder" ? a.selectionStart : null;
+  $("#mvRun").innerHTML = mvRun() + mvNote(); $("#dkList").innerHTML = dkRows(); $("#mvPlan").innerHTML = mvPlan();
+  const all = $("#mvAll"); if (all) all.indeterminate = !all.checked && dkHits().slice(0, DK_SHOW).some(h => MV.sel.has(h.hash) && !mvWhy(h));
+  if (key && !a.isConnected) { const el = $("#diskPage").querySelector(key); el?.focus({preventScroll: true}); if (at != null) el?.setSelectionRange(at, at); }
+}
+async function mvLoad() {
+  try { MV.data = await api("GET", "/api/moves"); MV.error = null; if (MV.data.torrents) MV.torrents = MV.data.torrents; }
+  catch (e) { MV.error = plainError(e.message); }
+}
+// While a move is going, ask how far it is once a second; when it ends, look at everything anew.
+function mvWatch() {
+  clearTimeout(MV.timer);
+  if (!mvRunning() || !$("#diskPage").open) return;
+  MV.timer = setTimeout(async () => {
+    await mvLoad();
+    if (mvRunning()) { $("#mvRun").innerHTML = mvRun() + mvNote(); if (!$("#mvPlan").contains(document.activeElement)) $("#mvPlan").innerHTML = mvPlan(); }
+    else { MV.stopping = false; await dkReload(); toast(`${mvRunHead(MV.data.run)}.`, false); $("#mvRunHead")?.focus({preventScroll: true}); }
+    mvWatch();
+  }, 1000);
+}
+async function mvAct(act) {
+  if (act === "none") { MV.sel.clear(); renderMoves(); }
+  else if (act === "hide") { MV.hidden = MV.data.run.started_at; renderMoves(); }
+  else if (act === "review") { MV.askError = null; $("#mvAsk").innerHTML = mvAskHTML(); $("#mvAsk").showModal(); }
+  else if (act === "close") $("#mvAsk").close();
+  else if (act === "after" || act === "stop") {
+    MV.stopping ||= act === "stop";
+    try { await api("POST", "/api/moves/stop", {now: act === "stop"}); await mvLoad(); } catch (e) { MV.stopping = false; toast(plainError(e.message), false); }
+    renderMoves();
+  } else if (act === "go") {
+    const t = mvTally();
+    MV.sending = true; MV.askError = null; $("#mvAsk").innerHTML = mvAskHTML();
+    try {
+      const {run} = await api("POST", "/api/moves", {hashes: t.go.map(h => h.hash), volume_id: t.to.id, folder: t.folder, trash: MV.trash});
+      MV.data.run = run; MV.sel.clear(); MV.typing = MV.stopping = false; $("#mvAsk").close(); renderMoves(); mvWatch();
+      $("#mvRunHead")?.scrollIntoView({block: "center"});
+    } catch (e) { MV.askError = plainError(e.message); }
+    MV.sending = false;
+    if ($("#mvAsk").open) $("#mvAsk").innerHTML = mvAskHTML();
+  }
+}
+function mvChange(e) {
+  const el = e.target, id = el.dataset.mvT;
+  if (id) { el.checked ? MV.sel.add(id) : MV.sel.delete(id); MV.last = id; }
+  else if (el.id === "mvAll") { for (const h of dkHits().slice(0, DK_SHOW)) if (!mvWhy(h)) el.checked ? MV.sel.add(h.hash) : MV.sel.delete(h.hash); }
+  else if (el.id === "mvDest") { MV.dest = el.value; MV.typing = false; MV.folder = el.value ? mvFolders(+el.value)[0] ?? "/" : ""; }
+  else if (el.id === "mvFolderSel") {
+    if (el.value) MV.folder = el.value;
+    else { MV.typing = true; MV.folder = MV.folder.replace(/\/*$/, "/"); renderMoves(); const f = $("#mvFolder"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); return; }
+  } else return;
+  renderMoves();
+}
+// Shift and a click take every row between, as in the Finder.
+function mvRange(e) {
+  const id = e.target.dataset?.mvT; if (!id || !e.shiftKey || !MV.last) return;
+  const rows = dkHits().slice(0, DK_SHOW), a = rows.findIndex(h => h.hash === MV.last), b = rows.findIndex(h => h.hash === id);
+  if (a < 0) return;
+  for (const h of rows.slice(Math.min(a, b), Math.max(a, b) + 1)) if (!mvWhy(h)) e.target.checked ? MV.sel.add(h.hash) : MV.sel.delete(h.hash);
 }
 function dkFind(d) {
-  return `<section class="sp-card"><h4>Find a torrent</h4>
-    <div class="dk-find"><label class="sr" for="dkQ">Search names and folders</label><input type="search" id="dkQ" placeholder="Search names and folders" value="${esc(DK.q)}">
-    <label class="sr" for="dkVolSel">Drive</label><select id="dkVolSel"><option value="">Every drive</option>${d.volumes.map(v => `<option value="${v.id}" ${+DK.vol === v.id ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>
-    <label class="sr" for="dkStateSel">State</label><select id="dkStateSel"><option value="">Any state</option>${Object.entries(DK_FILTERS).map(([k, l]) => `<option value="${k}" ${DK.state === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-    <div id="dkList">${dkRows()}</div></section>`;
+  return `<section class="sp-card"><h4>Your torrents</h4>
+    <p>Tick torrents to move them to another drive or folder. They keep seeding from the new place.</p><div id="mvRun"></div>
+    <div class="dk-find mv-find"><label class="sr" for="dkQ">Search names and folders</label><input type="search" id="dkQ" placeholder="Search names and folders" value="${esc(DK.q)}">
+    <label class="sr" for="dkVolSel">Drive</label><select id="dkVolSel"><option value="">Every drive</option>${d.volumes.filter(v => v.torrents).map(v => `<option value="${v.id}" ${+DK.vol === v.id ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>
+    <label class="sr" for="dkStateSel">State</label><select id="dkStateSel"><option value="">Any state</option>${Object.entries(DK_FILTERS).map(([k, l]) => `<option value="${k}" ${DK.state === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+    <label class="sr" for="dkSortSel">Order</label><select id="dkSortSel">${Object.entries(DK_SORTS).map(([k, l]) => `<option value="${k}" ${DK.sort === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div id="dkList"></div><div id="mvPlan"></div></section>`;
 }
 const DK_HOWTO = `<p>bbt can't see your disks from where it runs. On the Mac that has Transmission, in bbt's folder, run:</p><pre>cargo run --release -p bbt-server -- scan</pre>
   <p class="hint">It reads Transmission's own records and looks for each torrent's files. It changes nothing on any disk, and asks the tracker nothing. Run it again when drives or torrents change; add <code>--dry-run</code> to see what it would send.</p>
-  <p class="hint">With <code>agent</code> in place of <code>scan</code> it scans and then stays. That is what lets a download use a file you already have ("Use my copy" in the download check), and lets bbt free the room of files held twice, above.</p>`;
+  <p class="hint">With <code>agent</code> in place of <code>scan</code> it scans and then stays. That is what lets a download use a file you already have ("Use my copy" in the download check), and lets bbt move torrents and free the room of files held twice, above.</p>`;
 function renderDiskPage() {
   const d = DK.data; if (!d) return;
   $("#dkWhen").textContent = d.scanned_at ? `Disks looked at ${fmtAgo(d.scanned_at)}` : "";
+  renderDkActs();
   if (!d.held.length) { $("#dkBody").innerHTML = `<section class="sp-card"><h4>Nothing here yet</h4>${DK_HOWTO}</section>`; return; }
-  $("#dkBody").innerHTML = (d.scanned_at ? dkDrives(d) : `<section class="sp-card"><h4>Disks not looked at yet</h4>${DK_HOWTO}</section>`) + `<div id="twBox"></div>` + dkFind(d)
+  $("#dkBody").innerHTML = (d.scanned_at ? dkDrives(d) : `<section class="sp-card"><h4>Disks not looked at yet</h4>${DK_HOWTO}</section>`) + dkFind(d) + `<div id="twBox"></div>`
     + (d.scanned_at ? `<section class="sp-card"><h4>Look again</h4>${DK_HOWTO}</section>` : "");
-  renderTwice();
+  renderTwice(); renderMoves();
 }
+/* ----- clear scan results: bbt forgets what it found, and touches no disk ----- */
+function dkAskHTML(busy, error) {
+  return `<h3 id="dkAskTitle">Clear scan results?</h3>
+    <p>bbt forgets your drives, where each torrent is, and what is held twice. Tags such as “On Archive” leave the lists, and downloads are no longer checked against what scans found.</p>
+    <p>No file on any disk is touched, and Transmission is left alone. Your marks, the kept .torrent files and torrents you downloaded through bbt stay.</p>
+    <p class="last">The next scan fills this in again. bbt's helper also scans each time it starts.</p>
+    ${error ? `<p class="ck-err" role="alert">${CK_ICON}<span>${esc(error)}</span></p>` : ""}
+    <div class="foot"><button type="button" data-dk="close">Not yet</button><button type="button" class="danger" data-dk="forget" ${busy ? "disabled" : ""}>${busy ? "Clearing…" : "Clear scan results"}</button></div>`;
+}
+$("#dkActs").addEventListener("click", e => { if (e.target.closest("#dkForget")) { $("#dkAsk").innerHTML = dkAskHTML(); $("#dkAsk").showModal(); } });
+$("#dkAsk").addEventListener("click", async e => {
+  const act = e.target.closest("[data-dk]")?.dataset.dk;
+  if (act === "close") $("#dkAsk").close();
+  if (act !== "forget") return;
+  $("#dkAsk").innerHTML = dkAskHTML(true);
+  try { await api("POST", "/api/catalog/forget", {}); }
+  catch (err) { $("#dkAsk").innerHTML = dkAskHTML(false, plainError(err.message)); return; }
+  MV.sel.clear(); MV.dest = MV.folder = DK.vol = DK.state = "";
+  $("#dkAsk").close(); await dkReload(); toast("Scan results cleared.", false);
+  loadKeepingPlace();
+});
 // The drives and torrents, and the files held twice, as they are now.
 async function dkReload() {
-  try { [DK.data] = await Promise.all([api("GET", "/api/catalog"), twLoad()]); renderDiskPage(); }
+  try { [DK.data] = await Promise.all([api("GET", "/api/catalog"), twLoad(), mvLoad()]); renderDiskPage(); }
   catch (e) { $("#dkBody").innerHTML = `<p class="err">Couldn't load the disks page. ${esc(e.message)}</p>`; }
 }
 async function openDiskPage() {
   const dlg = $("#diskPage");
   if (!dlg.open) dlg.showModal();
   await dkReload();
-  twWatch();
+  twWatch(); mvWatch();
 }
 $("#dkBtn").onclick = openDiskPage;
-$("#diskPage").addEventListener("close", () => { clearTimeout(TW.timer); if (location.hash === "#disks") history.replaceState(null, "", location.pathname); });
+$("#diskPage").addEventListener("close", () => { clearTimeout(TW.timer); clearTimeout(MV.timer); if (location.hash === "#disks") history.replaceState(null, "", location.pathname); });
 $("#diskPage").addEventListener("change", e => {
-  const gi = e.target.dataset.g; if (gi == null) return;
+  const gi = e.target.dataset.g; if (gi == null) return mvChange(e);
   TW.choice.set(twKey(TW.data.groups[+gi]), e.target.value); renderTwice();
 });
-$("#diskPage").addEventListener("click", e => { const act = e.target.closest("[data-tw]")?.dataset.tw; if (act) twAct(act); });
+$("#diskPage").addEventListener("click", e => { const act = e.target.closest("[data-tw]")?.dataset.tw; if (act) return twAct(act); const mv = e.target.closest("[data-mv]")?.dataset.mv; if (mv) mvAct(mv); else mvRange(e); });
+$("#mvAsk").addEventListener("click", e => { const act = e.target.closest("[data-mv]")?.dataset.mv; if (act) mvAct(act); });
+$("#mvAsk").addEventListener("change", e => { if (e.target.id === "mvTrash") { MV.trash = e.target.checked; $("#mvAsk").innerHTML = mvAskHTML(); $("#mvTrash").focus(); } });
 $("#twAsk").addEventListener("click", e => { const act = e.target.closest("[data-tw]")?.dataset.tw; if (act) twAct(act); });
 $("#twAsk").addEventListener("change", e => {
   if (e.target.id !== "twForGood") return;
   TW.trash = !e.target.checked; $("#twAsk").innerHTML = twAskHTML(); $("#twForGood")?.focus(); renderTwice();
 });
-// Only the table is redrawn, so the search box keeps its place.
+// Only the list is redrawn, so the search box keeps its place.
 $("#diskPage").addEventListener("input", e => {
   if (e.target.id === "dkQ") DK.q = e.target.value;
   else if (e.target.id === "dkVolSel") DK.vol = e.target.value;
   else if (e.target.id === "dkStateSel") DK.state = e.target.value;
+  else if (e.target.id === "dkSortSel") DK.sort = e.target.value;
+  else if (e.target.id === "mvFolder") MV.folder = e.target.value;
   else return;
-  $("#dkList").innerHTML = dkRows();
+  renderMoves();
 });
 if (location.hash === "#disks") openDiskPage();
 

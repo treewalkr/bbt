@@ -60,9 +60,31 @@ What bbt keeps:
 - a copy of every `.torrent` file, in `torrents/` next to the database, including the ones you download through bbt. Transmission deletes its copy when you remove a torrent; bbt's stays, with the torrent's last known place.
 - each drive by where it is mounted (`/Volumes/Name`), with its format and free room. A drive that is unplugged during a scan keeps what bbt last knew about it.
 
-The **Disks** page (the drive button in the sidebar) lists the drives, lets you search every torrent for where it is, and shows big files held by more than one torrent. **Identical** means the torrents' own checksums agree; **Same size** means only the size matches. Two files of one size whose checksums disagree are two files, and are not listed. Files you deselected in Transmission are never counted, and neither are files Transmission has not finished: a file still downloading is not a copy you have.
+The **Disks** page (the drive button in the sidebar) lists the drives, lets you search every torrent for where it is and [move it](#move-torrents), and shows big files held by more than one torrent. **Identical** means the torrents' own checksums agree; **Same size** means only the size matches. Two files of one size whose checksums disagree are two files, and are not listed. Files you deselected in Transmission are never counted, and neither are files Transmission has not finished: a file still downloading is not a copy you have.
 
 In the lists, a tag such as **On Archive** marks a torrent you have, and **Same release on Archive** one whose release you have from another upload; details give the folder. bbt ties a catalog entry to a torrent in its lists for sure when you downloaded it through bbt, and otherwise by its name, by when you marked it Downloaded, or by its release code, always with a matching size.
+
+**Clear scan results** on the Disks page makes bbt forget all of that: the drives, where torrents are, and every torrent it knows only from a scan. It touches no file on your disks and nothing in Transmission. The kept `.torrent` files, your marks and torrents downloaded through bbt stay. The next scan fills the page again, and the helper (`agent`) scans each time it starts.
+
+### Move torrents
+
+Under **Your torrents** on the Disks page, tick torrents, choose a drive and a folder, and press **Review**. Whole torrents move, not single files: Transmission keeps one place per torrent. It needs the helper running (`agent`, see [Use my copy](#use-my-copy)) and Transmission answering. One torrent after another:
+
+1. The helper copies it to a folder of its own beside where it will go, while Transmission keeps seeding the original. What is left of files you deselected goes along.
+2. It reads the copy back from the drive and compares every byte with the original.
+3. The copy takes its place, and Transmission is told. A paused torrent stays paused.
+4. The original is deleted, or put in the Trash if you ticked that in the review. This waits until Transmission has written the new place in its own records, which it does every 6 minutes: killed before that, it would come back looking for the original. The next torrent doesn't wait.
+
+Between two folders of one drive nothing is copied; Transmission renames the files.
+
+bbt never replaces a file. If anything is already there under a torrent's names, that torrent stays where it is. So does one that is unfinished, that has files missing, that is on a drive this Mac can't write to, or that shares its very files with another torrent. **Stop now** gives up the copy in hand and removes it; **Stop after this one** finishes it first.
+
+Worth knowing:
+
+- A torrent whose files share their space with another's (Use my copy, Share the space) takes its full size on the new drive, and frees nothing where it was for as long as the other stays there.
+- If a drive is unplugged during a copy, the original is untouched. The half-made copy, a hidden folder named `.bbt-move-…`, is removed the next time bbt copies something to that folder.
+- If bbt or its helper is stopped after step 3 and before step 4, the torrent seeds from the new place and the original stays on disk. Remove it yourself.
+- `scan` also lists connected drives that hold no torrent yet, so you can move to an empty one.
 
 ### Held twice
 
@@ -115,7 +137,7 @@ The server can't reach your disks, so this is done by a helper that runs beside 
 
     cargo run --release -p bbt-server -- agent
 
-It scans once, as `scan` does, then stays and waits for work from bbt (`--server` and `--client-dir` as for `scan`). It asks bbt; nothing new listens on your Mac. Before it touches anything it looks the file up in Transmission's own records, takes it only if Transmission has finished it, and for Use my copy never replaces a file that is already there. The same helper frees the room of files [held twice](#held-twice).
+It scans once, as `scan` does, then stays and waits for work from bbt (`--server` and `--client-dir` as for `scan`). It asks bbt; nothing new listens on your Mac. Before it touches anything it looks the file up in Transmission's own records, takes it only if Transmission has finished it, and for Use my copy never replaces a file that is already there. The same helper [moves torrents](#move-torrents) and frees the room of files [held twice](#held-twice).
 
 The option shows when the copy is in a torrent Transmission still has, the last scan found it, it sits on the drive Transmission downloads to, and that drive is APFS. A copy on an external exFAT or NTFS drive can only be skipped or downloaded again. bbt suggests Use my copy for an Identical file. For a Same size file you can choose it yourself: it is the way to find out.
 

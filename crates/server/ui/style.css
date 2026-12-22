@@ -407,6 +407,49 @@ dialog.tw-ask{width:min(640px,94vw)}
 .tw-ask label.good input{accent-color:#F3A3B6;margin:0}
 .tw-ask .last{margin:8px 0 0;font-size:12px;color:var(--faint)}
 .tw-ask .foot{margin-top:16px}
+/* ---------- your torrents, and moving them ---------- */
+.mv-find{margin:10px 0 0}
+.mv-row{display:grid;grid-template-columns:20px minmax(0,1fr) 76px 150px;gap:0 12px;align-items:start;padding:9px 6px;border-top:1px solid var(--line);font-size:13px;cursor:pointer}
+.mv-row input{width:16px;height:16px;margin:2px 0 0;accent-color:var(--text);cursor:inherit}
+.mv-row:hover:not(.no):not(.head){background:var(--raise)}
+.mv-row.on{background:var(--raise)}
+.mv-row.no{cursor:default}
+.mv-row.no .nm>.dk-name,.mv-row.no .sz{color:var(--faint)}
+.mv-row.head{border-top:0;margin-top:6px;padding-block:4px;font-size:12px;color:var(--faint)}
+.mv-row small{display:block;font-size:12px;color:var(--faint);overflow-wrap:anywhere}
+.mv-row small b{color:var(--muted);font-weight:500}
+.mv-row .sz{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.mv-row .st{font-size:12px;color:var(--muted)}
+.mv-row.no .st,.mv-short{color:var(--watch)}
+.mv-l{flex:1 1 380px;min-width:0}
+.mv-to{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mv-to>b{font-size:13px;font-weight:600}
+.mv-to select,.mv-to input{max-width:100%}
+.mv-to input{border:1px solid var(--line);background:var(--raise);color:var(--text);border-radius:var(--r-s);padding:6px 10px;font:inherit;font-size:13px}
+.mv-acts{display:flex;gap:8px}
+.mv-steps{list-style:none;padding:0}
+.tw-note>.mv-steps{margin-top:4px}
+.mv-steps li{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:2px 10px;padding:9px 0;border-top:1px solid var(--line)}
+.mv-steps .ico{width:16px;height:16px;margin-top:2px;color:var(--faint)}
+.mv-steps .done .ico{color:var(--got)}
+.mv-steps .busy .ico,.mv-steps .no .ico,.mv-steps .no .sub{color:var(--watch)}
+.mv-steps .sz{color:var(--muted);white-space:nowrap}
+.mv-steps .sub{grid-column:2/-1;font-size:12px;color:var(--muted)}
+.mv-steps .tw-prog{margin:3px 0 5px}
+.mv-way{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;margin:10px 0 0;font-size:13px}
+.mv-way dt{color:var(--faint)}
+.mv-way dd{margin:0;overflow-wrap:anywhere}
+.tw-ask ol{margin:0;padding-left:20px;font-size:13px;color:var(--muted)}
+.tw-ask ol li{display:list-item;border:0;padding:2px 0}
+@media (max-width:640px){
+  .mv-row{grid-template-columns:20px minmax(0,1fr) auto}
+  .mv-row .st{grid-column:2/-1}
+  .mv-row.head .st{display:none}
+  .mv-to>b{flex-basis:100%}
+  .mv-to select,.mv-to input{flex:1 1 130px;min-width:0}
+  .mv-acts{flex:1}
+  .mv-acts button{flex:1}
+}
 .hide-titles .dk-name{filter:blur(6px)}
 .hide-titles.peek .dk-name{filter:none}
 
