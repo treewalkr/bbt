@@ -64,7 +64,7 @@ The **Disks** page (the drive button in the sidebar) lists the drives, lets you 
 
 In the lists, a tag such as **On Archive** marks a torrent you have, and **Same release on Archive** one whose release you have from another upload; details give the folder. bbt ties a catalog entry to a torrent in its lists for sure when you downloaded it through bbt, and otherwise by its name, by when you marked it Downloaded, or by its release code, always with a matching size.
 
-**Clear scan results** on the Disks page makes bbt forget all of that: the drives, where torrents are, and every torrent it knows only from a scan. It touches no file on your disks and nothing in Transmission. The kept `.torrent` files, your marks and torrents downloaded through bbt stay. The next scan fills the page again, and the helper (`agent`) scans each time it starts.
+**Clear scan results** on the Disks page makes bbt forget all of that: the drives, where torrents are, and every torrent it knows only from a scan. It touches no file on your disks and nothing in Transmission. The kept `.torrent` files, your marks and torrents downloaded through bbt stay. The next scan fills the page again, and the helper (`agent`) scans each time it starts. The button is greyed out while there is nothing to clear.
 
 ### Move torrents
 

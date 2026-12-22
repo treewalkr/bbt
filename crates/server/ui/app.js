@@ -3044,7 +3044,9 @@ function twHTML() {
 }
 function renderDkActs() {
   const on = TW.data?.agent.on, scans = DK.data?.scanned_at || DK.data?.volumes.length;
-  $("#dkActs").innerHTML = (scans ? `<button type="button" id="dkForget" ${TW.looking || twRunning() || mvRunning() ? "disabled" : ""}>Clear scan results</button> ` : "") + (on ? `<button type="button" data-tw="look" ${TW.looking || twRunning() ? "disabled" : ""}>${TW.looking ? "Looking…" : "Look again"}</button>` : "");
+  const busy = TW.looking || twRunning() || mvRunning();
+  const why = busy ? "Wait until bbt is done with your disks" : scans ? "" : "There are no scan results to clear";
+  $("#dkActs").innerHTML = `<button type="button" id="dkForget" ${why ? `disabled title="${why}"` : ""}>Clear scan results</button>` + (on ? ` <button type="button" data-tw="look" ${TW.looking || twRunning() ? "disabled" : ""}>${TW.looking ? "Looking…" : "Look again"}</button>` : "");
 }
 // Redraw the list alone, keeping the choice that had the keyboard.
 function renderTwice() {
