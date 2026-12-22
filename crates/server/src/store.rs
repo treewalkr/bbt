@@ -222,6 +222,25 @@ CREATE TABLE shared_files (
     PRIMARY KEY (hash, idx)
 ) WITHOUT ROWID;
 ";
+/// What freeing the room of files held twice left behind (see `dedup`): pairs of
+/// files of one size that were read and found to differ, and files bbt removed
+/// itself, which no torrent holds any more whatever the client's record still says.
+const SCHEMA_V15: &str = "
+CREATE TABLE unlike_files (
+    hash       TEXT    NOT NULL,
+    idx        INTEGER NOT NULL,
+    other_hash TEXT    NOT NULL,
+    other_idx  INTEGER NOT NULL,
+    found_at   INTEGER NOT NULL,
+    PRIMARY KEY (hash, idx, other_hash, other_idx)
+) WITHOUT ROWID;
+CREATE TABLE removed_files (
+    hash       TEXT    NOT NULL,
+    idx        INTEGER NOT NULL,
+    removed_at INTEGER NOT NULL,
+    PRIMARY KEY (hash, idx)
+) WITHOUT ROWID;
+";
 
 /// Snapshots older than this are thinned to the last one of each day.
 pub const SNAPSHOT_FULL_DAYS: i64 = 45;
@@ -351,6 +370,12 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(SCHEMA_V14)?;
             tx.pragma_update(None, "user_version", 14)?;
+            tx.commit()?;
+        }
+        if version < 15 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_V15)?;
+            tx.pragma_update(None, "user_version", 15)?;
             tx.commit()?;
         }
         Ok(Self { conn })

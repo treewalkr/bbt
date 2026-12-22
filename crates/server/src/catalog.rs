@@ -176,13 +176,24 @@ pub struct DiskCopy {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DupFile {
     pub hash: String,
+    /// Its place in the torrent.
+    pub idx: u32,
     pub torrent: String,
+    /// Its path inside the torrent.
     pub path: String,
+    /// Where it is on disk, going by where the torrent was last seen.
+    pub at: Option<String>,
     pub volume_id: Option<i64>,
+    pub in_client: bool,
+    /// The torrent's other files that you chose: what it still holds without this one.
+    pub others: u32,
     /// A second name for another file of the group, put there by "Use my copy": the
     /// two take one file's room.
     pub shared: bool,
 }
+
+/// A file of a torrent the client has, or had.
+pub type FileKey<'a> = (&'a str, u32);
 
 /// Files of one size held more than once.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -243,6 +254,16 @@ fn signatures(m: &Metainfo) -> Vec<Option<String>> {
             Some(format!("{}:{digest}", m.piece_length))
         })
         .collect()
+}
+
+/// Two files of one size whose fingerprints prove them different: both have one, cut
+/// into pieces of the same length, and the two disagree. Fingerprints from pieces of
+/// different lengths say nothing about each other.
+fn sigs_differ(a: Option<&str>, b: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    a != b && a.split_once(':').map(|x| x.0) == b.split_once(':').map(|x| x.0)
 }
 
 /// The tracker lists sizes rounded to two decimals of their unit, so a listed size
@@ -341,6 +362,16 @@ impl Store {
             })?;
             volumes.insert(&v.mount, id);
         }
+        // Files bbt removed itself. The client is told to stop wanting each, and writes
+        // that down in its own time: until then its record still says "wanted".
+        let mut removed: HashMap<String, Vec<u32>> = HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT hash, idx FROM removed_files")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                removed.entry(r.get(0)?).or_default().push(r.get(1)?);
+            }
+        }
         // Scans a second apart must still tell this report's torrents from the rest.
         tx.execute(
             "UPDATE held SET scanned_at = NULL WHERE scanned_at = ?1",
@@ -383,6 +414,21 @@ impl Store {
                 for idx in &t.unwanted {
                     unwanted.execute(params![t.hash, idx])?;
                 }
+                for idx in removed.get(&t.hash).into_iter().flatten() {
+                    // The client has written "not wanted" down by now, or the file is
+                    // wanted again and found on disk (downloaded anew since). Either
+                    // way its own record says how things are from here on.
+                    let noted = t.unwanted.contains(idx);
+                    let back = !noted && t.missing.as_ref().is_some_and(|gone| !gone.contains(idx));
+                    if noted || back {
+                        tx.execute(
+                            "DELETE FROM removed_files WHERE hash = ?1 AND idx = ?2",
+                            params![t.hash, idx],
+                        )?;
+                    } else {
+                        unwanted.execute(params![t.hash, idx])?;
+                    }
+                }
                 let known = seen.execute(params![
                     t.hash,
                     volumes.get(t.mount.as_str()),
@@ -421,6 +467,12 @@ impl Store {
             "UPDATE held SET in_client = 0 WHERE in_client = 1 AND scanned_at IS NOT ?1",
             [now],
         )? as u32;
+        // A torrent the client no longer has needs no watching: should it be added
+        // again one day, which files it asks for is yours to say.
+        tx.execute(
+            "DELETE FROM removed_files WHERE hash IN (SELECT hash FROM held WHERE NOT in_client)",
+            [],
+        )?;
         tx.execute(
             "INSERT INTO kv (key, value) VALUES ('catalog_scanned_at', ?1)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -552,6 +604,102 @@ impl Store {
         Ok(())
     }
 
+    /// Note that two files of one size were read and found to differ: they are never
+    /// again listed as one file held twice.
+    pub fn note_unlike(&self, a: FileKey, b: FileKey, now: i64) -> Result<()> {
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        self.conn.execute(
+            "INSERT OR IGNORE INTO unlike_files (hash, idx, other_hash, other_idx, found_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![first.0, first.1, second.0, second.1, now],
+        )?;
+        Ok(())
+    }
+
+    /// Note that bbt removed a file from disk, and told the client to stop wanting it.
+    /// `gone`: it was the last file the torrent held, and the client was told to
+    /// forget the torrent. It stays in the catalog, without a place.
+    pub fn note_removed(&mut self, file: FileKey, gone: bool, now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if gone {
+            tx.execute("DELETE FROM removed_files WHERE hash = ?1", [file.0])?;
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO removed_files (hash, idx, removed_at) VALUES (?1, ?2, ?3)",
+                params![file.0, file.1, now],
+            )?;
+        }
+        tx.execute(
+            "UPDATE held_files SET wanted = 0, on_disk = 0 WHERE hash = ?1 AND idx = ?2",
+            params![file.0, file.1],
+        )?;
+        // No longer a file two names share, whichever of the two it was.
+        tx.execute(
+            "DELETE FROM shared_files
+             WHERE (hash = ?1 AND idx = ?2) OR (of_hash = ?1 AND of_idx = ?2)",
+            params![file.0, file.1],
+        )?;
+        tx.execute(
+            "UPDATE held SET
+                wanted_files = (SELECT COUNT(*) FROM held_files WHERE hash = ?1 AND wanted AND NOT pad),
+                wanted_bytes = (SELECT COALESCE(SUM(size_bytes), 0) FROM held_files
+                                WHERE hash = ?1 AND wanted AND NOT pad)
+             WHERE hash = ?1",
+            [file.0],
+        )?;
+        tx.execute(
+            "UPDATE held SET
+                found_files = (SELECT COUNT(*) FROM held_files f
+                               WHERE f.hash = ?1 AND f.wanted AND NOT f.pad AND f.on_disk
+                                 AND COALESCE(f.done, held.complete)),
+                found_bytes = (SELECT COALESCE(SUM(f.size_bytes), 0) FROM held_files f
+                               WHERE f.hash = ?1 AND f.wanted AND NOT f.pad AND f.on_disk
+                                 AND COALESCE(f.done, held.complete))
+             WHERE hash = ?1 AND checked_at IS NOT NULL",
+            [file.0],
+        )?;
+        if gone {
+            tx.execute(
+                "UPDATE held SET in_client = 0, volume_id = NULL, path = NULL WHERE hash = ?1",
+                [file.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Files bbt removed from torrents the client still has, which no scan has yet found
+    /// the client's own record to say "not wanted" of.
+    pub fn removed_unnoted(&self) -> Result<Vec<(String, u32)>> {
+        Ok(self
+            .conn
+            .prepare(
+                "SELECT r.hash, r.idx FROM removed_files r JOIN held h ON h.hash = r.hash
+                 WHERE h.in_client ORDER BY r.hash, r.idx",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The client's record says "not wanted" of a file bbt removed, or is sure to by
+    /// now: there is nothing left to watch over.
+    pub fn removed_noted(&self, file: FileKey) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM removed_files WHERE hash = ?1 AND idx = ?2",
+            params![file.0, file.1],
+        )?;
+        Ok(())
+    }
+
+    /// The padding files of a torrent, by their place in it.
+    pub fn pads(&self, hash: &str) -> Result<HashSet<u32>> {
+        Ok(self
+            .conn
+            .prepare("SELECT idx FROM held_files WHERE hash = ?1 AND pad")?
+            .query_map([hash], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// When the last scan reported, if one ever has.
     pub fn scanned_at(&self) -> Result<Option<i64>> {
         Ok(self.get("catalog_scanned_at")?.and_then(|v| v.parse().ok()))
@@ -626,54 +774,104 @@ impl Store {
         const CHOSEN: &str = "f.wanted AND NOT f.pad AND f.size_bytes >= ?1
              AND COALESCE(f.on_disk, 1) AND COALESCE(f.done, h.complete)";
         let sql = format!(
-            "SELECT f.size_bytes, f.hash, h.name, f.path, h.volume_id, f.sig, f.hash || ':' || f.idx,
+            "SELECT f.size_bytes, f.hash, h.name, f.path, h.volume_id, f.sig, f.idx,
                     (SELECT s.of_hash || ':' || s.of_idx FROM shared_files s
-                     WHERE s.hash = f.hash AND s.idx = f.idx)
+                     WHERE s.hash = f.hash AND s.idx = f.idx),
+                    h.path, h.in_client, COALESCE(h.wanted_files, h.files)
              FROM held_files f JOIN held h ON h.hash = f.hash
              WHERE {CHOSEN} AND f.size_bytes IN (
                  SELECT f.size_bytes FROM held_files f JOIN held h ON h.hash = f.hash WHERE {CHOSEN}
                  GROUP BY f.size_bytes HAVING COUNT(DISTINCT f.hash) > 1 AND COUNT(*) = COUNT(DISTINCT f.hash))
              ORDER BY f.size_bytes DESC, h.added_at, f.hash"
         );
-        // With each group: its files' fingerprints, and each file's own key beside
-        // the key of the file it was made a second name of.
-        type Keys = Vec<(String, Option<String>)>;
-        let mut groups: Vec<(DupGroup, Vec<Option<String>>, Keys)> = Vec::new();
+        // Pairs read and found to differ, both ways round.
+        let mut unlike: HashSet<(String, String)> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT hash || ':' || idx, other_hash || ':' || other_idx FROM unlike_files",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (a, b): (String, String) = (r.get(0)?, r.get(1)?);
+                unlike.insert((b.clone(), a.clone()));
+                unlike.insert((a, b));
+            }
+        }
+        /// A file of a group: its fingerprint, its own key, and the key of the file
+        /// it was made a second name of.
+        struct Member {
+            size: u64,
+            file: DupFile,
+            sig: Option<String>,
+            key: String,
+            of: Option<String>,
+        }
+        // Files of one size that may be one file: a file joins the first set it is
+        // not known to differ from any member of.
+        let mut sets: Vec<Vec<Member>> = Vec::new();
+        let mut first_of_size = 0;
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query([BIG_FILE])?;
         while let Some(r) = rows.next()? {
             let size: u64 = r.get(0)?;
-            if groups.last().is_none_or(|(g, ..)| g.size_bytes != size) {
-                groups.push((
-                    DupGroup {
-                        size_bytes: size,
-                        proved: false,
-                        files: Vec::new(),
-                    },
-                    Vec::new(),
-                    Vec::new(),
-                ));
-            }
-            let (group, sigs, keys) = groups.last_mut().expect("pushed above");
-            group.files.push(DupFile {
-                hash: r.get(1)?,
-                torrent: r.get(2)?,
-                path: r.get(3)?,
-                volume_id: r.get(4)?,
-                shared: false,
+            let (hash, idx): (String, u32) = (r.get(1)?, r.get(6)?);
+            let (path, top): (String, Option<String>) = (r.get(3)?, r.get(8)?);
+            // The torrent's top file or folder is the first part of each file's path.
+            let at = top.as_deref().and_then(|top| {
+                let folder = std::path::Path::new(top).parent()?;
+                Some(folder.join(&path).to_string_lossy().into_owned())
             });
-            sigs.push(r.get(5)?);
-            keys.push((r.get(6)?, r.get(7)?));
+            let wanted: u32 = r.get(10)?;
+            let member = Member {
+                size,
+                key: format!("{hash}:{idx}"),
+                file: DupFile {
+                    hash,
+                    idx,
+                    torrent: r.get(2)?,
+                    path,
+                    at,
+                    volume_id: r.get(4)?,
+                    in_client: r.get(9)?,
+                    others: wanted.saturating_sub(1),
+                    shared: false,
+                },
+                sig: r.get(5)?,
+                of: r.get(7)?,
+            };
+            if sets.last().is_none_or(|set| set[0].size != size) {
+                first_of_size = sets.len();
+            }
+            let fits = |set: &Vec<Member>| {
+                let differs = |m: &Member| {
+                    unlike.contains(&(m.key.clone(), member.key.clone()))
+                        || sigs_differ(m.sig.as_deref(), member.sig.as_deref())
+                };
+                !set.iter().any(differs)
+            };
+            match sets[first_of_size..].iter().position(fits) {
+                Some(at) => sets[first_of_size + at].push(member),
+                None => sets.push(vec![member]),
+            }
         }
-        let mut groups: Vec<DupGroup> = groups
+        let mut groups: Vec<DupGroup> = sets
             .into_iter()
-            .map(|(mut g, sigs, keys)| {
-                g.proved = sigs[0].is_some() && sigs.iter().all(|s| *s == sigs[0]);
-                let here: HashSet<&str> = keys.iter().map(|(own, _)| own.as_str()).collect();
-                for (file, (_, of)) in g.files.iter_mut().zip(&keys) {
-                    file.shared = of.as_deref().is_some_and(|of| here.contains(of));
+            .map(|set| {
+                let size_bytes = set[0].size;
+                let proved = set[0].sig.is_some() && set.iter().all(|m| m.sig == set[0].sig);
+                let here: HashSet<&str> = set.iter().map(|m| m.key.as_str()).collect();
+                let shared: Vec<bool> = (set.iter())
+                    .map(|m| m.of.as_deref().is_some_and(|of| here.contains(of)))
+                    .collect();
+                let mut files: Vec<DupFile> = set.into_iter().map(|m| m.file).collect();
+                for (file, shared) in files.iter_mut().zip(shared) {
+                    file.shared = shared;
                 }
-                g
+                DupGroup {
+                    size_bytes,
+                    proved,
+                    files,
+                }
             })
             .collect();
         let own = |g: &DupGroup| g.files.iter().filter(|f| !f.shared).count() as u64;
@@ -1142,11 +1340,15 @@ mod tests {
             0,
         );
         let d = keep(&mut s, "three.mkv", &[], big + 5);
-        // Same size, both at the start of a piece, other content: the hashes disagree.
+        // Same size, both at the start of a piece, other content: the hashes disagree,
+        // so these are two files.
         let other =
             metainfo::parse(&metainfo::testing::torrent_of("four.mkv", &[], big + 77, 1)).unwrap();
         s.keep_torrent(&other, None, 10).unwrap();
-        let e = keep(&mut s, "five.mkv", &[], big + 77);
+        keep(&mut s, "five.mkv", &[], big + 77);
+        // One more that is the same file twice.
+        let e = keep(&mut s, "six.mkv", &[], big + 99);
+        keep(&mut s, "seven.mkv", &[], big + 99);
         // Equal parts of a split archive, and a small file: neither counts.
         keep(
             &mut s,
@@ -1174,7 +1376,7 @@ mod tests {
         let dups = s.duplicates().unwrap();
         assert_eq!(
             (dups.group_count, dups.extra_bytes, dups.proved_bytes),
-            (3, 3 * big + 82, big)
+            (3, 3 * big + 104, 2 * big + 99)
         );
         let hashes = |g: &DupGroup| {
             g.files
@@ -1182,7 +1384,8 @@ mod tests {
                 .map(|f| f.hash.clone())
                 .collect::<HashSet<_>>()
         };
-        let proved = dups.groups.iter().find(|g| g.proved).unwrap();
+        let proved = dups.groups.iter().find(|g| g.size_bytes == big).unwrap();
+        assert!(proved.proved);
         assert_eq!(hashes(proved), HashSet::from([a.clone(), b.clone()]));
         let sized = dups
             .groups
@@ -1191,12 +1394,7 @@ mod tests {
             .unwrap();
         assert!(!sized.proved);
         assert_eq!(hashes(sized), HashSet::from([c.clone(), d.clone()]));
-        let differ = dups
-            .groups
-            .iter()
-            .find(|g| g.size_bytes == big + 77)
-            .unwrap();
-        assert!(!differ.proved && hashes(differ).contains(&e));
+        assert!(dups.groups.iter().all(|g| g.size_bytes != big + 77));
         assert_eq!(
             sized.files.iter().find(|f| f.hash == c).unwrap().path,
             "Pack/two.mkv"
@@ -1226,7 +1424,7 @@ mod tests {
                 unfinished: left,
                 complete,
                 missing: None,
-                ..seen(&e, "/Volumes/Archive", "/Volumes/Archive/five.mkv")
+                ..seen(&e, "/Volumes/Archive", "/Volumes/Archive/six.mkv")
             }],
         };
         s.apply_report(&unfinished(Some(vec![0]), false), 600)
@@ -1237,6 +1435,140 @@ mod tests {
         assert_eq!(s.duplicates().unwrap().group_count, 0);
         s.apply_report(&unfinished(None, true), 800).unwrap();
         assert_eq!(s.duplicates().unwrap().group_count, 1);
+    }
+
+    /// Every torrent in the catalog, finished and found, on one connected drive.
+    fn all_found(s: &mut Store, now: i64) {
+        let report = Report {
+            unread: vec![],
+            volumes: vec![drive("/Volumes/Archive", "Archive", true)],
+            torrents: (s.held_hashes().unwrap().iter())
+                .map(|hash| TorrentSeen {
+                    unfinished: Some(vec![]),
+                    ..seen(
+                        hash,
+                        "/Volumes/Archive",
+                        &format!("/Volumes/Archive/dl/{hash}"),
+                    )
+                })
+                .collect(),
+        };
+        s.apply_report(&report, now).unwrap();
+    }
+
+    #[test]
+    fn files_found_to_differ_are_not_one_file_held_twice() {
+        let mut s = Store::open_in_memory().unwrap();
+        let big = 40 << 20;
+        let a = keep(&mut s, "one.mkv", &[], big);
+        let b = keep(&mut s, "two.mkv", &[], big);
+        let c = keep(&mut s, "three.mkv", &[], big);
+        all_found(&mut s, 400);
+        let held = |s: &Store| -> Vec<HashSet<String>> {
+            let groups = s.duplicates().unwrap().groups;
+            let hashes = |g: &DupGroup| g.files.iter().map(|f| f.hash.clone()).collect();
+            groups.iter().map(hashes).collect()
+        };
+        let set = |hashes: &[&String]| hashes.iter().map(|h| (*h).clone()).collect::<HashSet<_>>();
+        assert_eq!(held(&s), [set(&[&a, &b, &c])]);
+        let group = &s.duplicates().unwrap().groups[0];
+        let file = group.files.iter().find(|f| f.hash == a).unwrap();
+        assert_eq!((file.idx, file.others, file.in_client), (0, 0, true));
+        assert_eq!(file.at.as_deref(), Some("/Volumes/Archive/dl/one.mkv"));
+        // `a` and `b` were read and differ, whichever way round it is noted: each
+        // may still be the same as `c`, and the first to fit keeps it.
+        s.note_unlike((&b, 0), (&a, 0), 500).unwrap();
+        s.note_unlike((&a, 0), (&b, 0), 500).unwrap();
+        let now = held(&s);
+        assert_eq!(now.len(), 1);
+        assert!(now[0].contains(&c) && now[0].len() == 2);
+        let (with_c, apart) = if now[0].contains(&a) {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        // That one differs from `c` too: the other two are left to be compared.
+        s.note_unlike((with_c, 0), (&c, 0), 600).unwrap();
+        assert_eq!(held(&s), [set(&[apart, &c])]);
+        s.note_unlike((apart, 0), (&c, 0), 700).unwrap();
+        assert_eq!(s.duplicates().unwrap().group_count, 0);
+    }
+
+    #[test]
+    fn a_file_bbt_removed_is_no_longer_held() {
+        let mut s = Store::open_in_memory().unwrap();
+        let big = 40 << 20;
+        let single = keep(&mut s, "one.mkv", &[], big);
+        let pack = keep(
+            &mut s,
+            "Pack",
+            &[(&["cover.jpg"], 7), (&["two.mkv"], big)],
+            0,
+        );
+        let other = keep(&mut s, "three.mkv", &[], big);
+        all_found(&mut s, 400);
+        assert_eq!(s.duplicates().unwrap().groups[0].files.len(), 3);
+        let held = |s: &Store, hash: &str| {
+            let c = s.catalog().unwrap();
+            c.held.into_iter().find(|h| h.hash == hash).unwrap()
+        };
+        // Out of a torrent that holds more: the torrent stays, with one file less.
+        s.note_removed((&pack, 1), false, 500).unwrap();
+        let p = held(&s, &pack);
+        assert_eq!((p.files, p.size_bytes, p.state), (1, 7, State::Found));
+        assert!(p.in_client && p.path.is_some());
+        assert_eq!(s.duplicates().unwrap().groups[0].files.len(), 2);
+        // The last file of a torrent: the client forgot it, and it has no place.
+        s.note_shared(&other, 0, (&single, 0), 500).unwrap();
+        s.note_removed((&single, 0), true, 500).unwrap();
+        let gone = held(&s, &single);
+        assert!(!gone.in_client && gone.path.is_none() && gone.volume_id.is_none());
+        assert_eq!(gone.files, 0);
+        assert_eq!(s.duplicates().unwrap().group_count, 0);
+        let shared: u32 = (s.conn)
+            .query_row("SELECT COUNT(*) FROM shared_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(shared, 0);
+        // The client's record still says it wants the file, and the scan can't find
+        // it: it stays out, and nothing is said to be missing.
+        let scan = |s: &mut Store, now: i64, missing: Vec<u32>| {
+            let report = Report {
+                unread: vec![],
+                volumes: vec![drive("/Volumes/Archive", "Archive", true)],
+                torrents: vec![TorrentSeen {
+                    unfinished: Some(vec![]),
+                    missing: Some(missing),
+                    ..seen(&pack, "/Volumes/Archive", "/Volumes/Archive/dl/Pack")
+                }],
+            };
+            s.apply_report(&report, now).unwrap();
+        };
+        scan(&mut s, 600, vec![1]);
+        let p = held(&s, &pack);
+        assert_eq!((p.files, p.state), (1, State::Found));
+        // Asked for again and downloaded anew: it is held again.
+        scan(&mut s, 700, vec![]);
+        assert_eq!(held(&s, &pack).files, 2);
+        scan(&mut s, 800, vec![1]);
+        assert_eq!(held(&s, &pack).state, State::Partial);
+        // Only a file of a torrent the client keeps is watched over: not the one whose
+        // torrent went with it, and none of a torrent the client has dropped since.
+        s.note_removed((&pack, 1), false, 900).unwrap();
+        assert_eq!(s.removed_unnoted().unwrap(), [(pack.clone(), 1)]);
+        let nothing = Report {
+            unread: vec![],
+            volumes: vec![drive("/Volumes/Archive", "Archive", true)],
+            torrents: vec![],
+        };
+        s.apply_report(&nothing, 1000).unwrap();
+        assert!(s.removed_unnoted().unwrap().is_empty());
+        // Added to the client again one day, it is held as the client has it.
+        scan(&mut s, 1100, vec![]);
+        assert_eq!(held(&s, &pack).files, 2);
+        let rows: u32 = (s.conn)
+            .query_row("SELECT COUNT(*) FROM removed_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[test]

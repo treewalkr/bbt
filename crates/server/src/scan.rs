@@ -231,6 +231,12 @@ pub(crate) fn finished_file(
     Ok((kept_at(t, resume, idx as usize), file.length))
 }
 
+/// The folder the client saves the torrent with this info-hash in, if its record says.
+pub(crate) fn saved_in(torrents: &[ClientTorrent], hash: &str) -> Option<PathBuf> {
+    let t = torrents.iter().find(|t| t.meta.info_hash == hash)?;
+    Some(t.resume.as_ref()?.folder.clone())
+}
+
 /// The drive a path is on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {

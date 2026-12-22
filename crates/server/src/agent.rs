@@ -1,3 +1,5 @@
+//! The helper: disk work done for the server on the machine that has the disks.
+//!
 //! Use my copy: seed a torrent from a file you already have, without downloading it
 //! and without a second copy on disk.
 //!
@@ -10,23 +12,53 @@
 //! `bbt-server agent` on the machine that has them. It asks the server for work
 //! (never the other way round: nothing listens on the machine but bbt itself), and
 //! looks up each file in the client's own records before it touches anything.
+//!
+//! The same helper frees the room of files held twice (see `copies`), and looks at
+//! the disks again when asked.
 
+use crate::copies::{self, Compared, Tickets};
 use crate::scan::{self, ClientTorrent};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 
-/// Files to put in a folder for the torrent client to find.
+/// One piece of work for the helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
-    /// The folder the client saves the torrent in.
-    pub folder: String,
-    pub files: Vec<Place>,
+    pub work: Work,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Work {
+    /// Put files in `folder`, where the client saves a torrent, for it to find.
+    Place { folder: String, files: Vec<Place> },
+    /// Read two finished files start to end and say whether they are the same.
+    Compare { a: Source, b: Source },
+    /// Make one of two files just found the same a second name for the other.
+    Share { ticket: u64, give: Side },
+    /// Remove one of two files just found the same: to the Trash, or for good.
+    Remove {
+        ticket: u64,
+        which: Side,
+        trash: bool,
+    },
+    /// Look at the disks again and tell the server what is where.
+    Scan,
+}
+
+/// One of the two files of a [`Work::Compare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    A,
+    B,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,10 +86,42 @@ pub struct Placed {
     pub error: Option<String>,
 }
 
+/// How a job went.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Done {
+    Placed {
+        files: Vec<Placed>,
+    },
+    /// Every byte of the two files is the same. The ticket lets the helper act on
+    /// them, once, while both stay as they were read.
+    Same {
+        ticket: u64,
+    },
+    /// The first byte, counted from 0, at which the two files differ.
+    Differ {
+        at: u64,
+    },
+    Ok,
+    /// Why not, in words that can end a sentence. `side` names the file it is about.
+    Failed {
+        error: String,
+        #[serde(default)]
+        side: Option<Side>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Outcome {
     pub id: u64,
-    pub files: Vec<Placed>,
+    pub done: Done,
+}
+
+/// The helper is still at a job: how far it has read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Beat {
+    pub id: u64,
+    pub bytes: u64,
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -88,11 +152,19 @@ struct Inner {
     last_id: u64,
     queue: VecDeque<Job>,
     /// Who waits to hear how each job went.
-    waiting: HashMap<u64, oneshot::Sender<Vec<Placed>>>,
+    waiting: HashMap<u64, Waiter>,
     /// Asks for work being held open now.
     asking: u32,
     /// When the helper last asked, or stopped asking.
     seen: Option<Instant>,
+}
+
+struct Waiter {
+    tell: oneshot::Sender<Done>,
+    /// How far the helper says it has read.
+    read: Arc<AtomicU64>,
+    /// When the job was given, or the helper last said it was still at it.
+    heard: Instant,
 }
 
 /// An ask for work being held open: counted from start to end, however it ends.
@@ -140,28 +212,56 @@ impl Board {
             .expect("board lock")
             .waiting
             .remove(&outcome.id);
-        waiter.is_some_and(|tell| tell.send(outcome.files).is_ok())
+        waiter.is_some_and(|w| w.tell.send(outcome.done).is_ok())
     }
 
-    /// Give the helper a job and wait up to `wait` to hear how it went.
-    pub async fn run(
+    /// The helper says it is still at a job. False when nobody waits for it.
+    pub fn beat(&self, beat: &Beat) -> bool {
+        let mut inner = self.inner.lock().expect("board lock");
+        let Some(waiter) = inner.waiting.get_mut(&beat.id) else {
+            return false;
+        };
+        waiter.read.store(beat.bytes, Ordering::Relaxed);
+        waiter.heard = Instant::now();
+        true
+    }
+
+    /// Give the helper a job and wait to hear how it went: up to `wait`, and for as
+    /// long after as it keeps saying it is still at it.
+    pub async fn run(&self, work: Work, wait: Duration) -> Result<Done, Missed> {
+        self.run_watched(work, wait, Arc::default()).await
+    }
+
+    /// [`Board::run`], with how far the helper has read kept in `read` meanwhile.
+    pub async fn run_watched(
         &self,
-        folder: String,
-        files: Vec<Place>,
+        work: Work,
         wait: Duration,
-    ) -> Result<Vec<Placed>, Missed> {
-        let (tell, told) = oneshot::channel();
+        read: Arc<AtomicU64>,
+    ) -> Result<Done, Missed> {
+        let (tell, mut told) = oneshot::channel();
         let id = {
             let mut inner = self.inner.lock().expect("board lock");
             inner.last_id += 1;
             let id = inner.last_id;
-            inner.queue.push_back(Job { id, folder, files });
-            inner.waiting.insert(id, tell);
+            inner.queue.push_back(Job { id, work });
+            let heard = Instant::now();
+            inner.waiting.insert(id, Waiter { tell, read, heard });
             id
         };
         self.wake.notify_one();
-        if let Ok(Ok(placed)) = tokio::time::timeout(wait, told).await {
-            return Ok(placed);
+        loop {
+            match tokio::time::timeout(wait, &mut told).await {
+                Ok(Ok(done)) => return Ok(done),
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    let inner = self.inner.lock().expect("board lock");
+                    let at_it = |w: &Waiter| w.heard.elapsed() < wait;
+                    if !inner.waiting.get(&id).is_some_and(at_it) {
+                        break;
+                    }
+                }
+            }
         }
         let mut inner = self.inner.lock().expect("board lock");
         inner.waiting.remove(&id);
@@ -192,7 +292,7 @@ fn inside(folder: &Path, dest: &str) -> Result<PathBuf> {
 /// Give the file at `from` a second name, `to`, sharing its space. Never a real copy:
 /// where the drive can't share, it fails.
 #[cfg(target_os = "macos")]
-fn share(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn share(from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
     let (from_c, to_c) = (c(from)?, c(to)?);
@@ -213,7 +313,7 @@ fn share(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn share(_from: &Path, _to: &Path) -> Result<()> {
+pub(crate) fn share(_from: &Path, _to: &Path) -> Result<()> {
     bail!("sharing a file's space between two files is only built for a Mac's APFS drives")
 }
 
@@ -263,18 +363,19 @@ fn place_one(folder: &Path, torrents: &[ClientTorrent], file: &Place) -> Result<
     Ok(())
 }
 
-/// Do a job on this machine's disks: each file is tried, and each says how it went.
-pub fn place(client_dir: &Path, job: &Job) -> Vec<Placed> {
+/// Put files in place on this machine's disks: each is tried, and each says how it went.
+pub fn place(client_dir: &Path, folder: &str, files: &[Place]) -> Vec<Placed> {
     let all = |why: String| -> Vec<Placed> {
         let failed = |f: &Place| Placed {
             idx: f.idx,
             error: Some(why.clone()),
         };
-        job.files.iter().map(failed).collect()
+        files.iter().map(failed).collect()
     };
-    let folder = Path::new(&job.folder);
+    let asked = folder;
+    let folder = Path::new(folder);
     if !folder.is_absolute() {
-        return all(format!("{:?} is not a folder on this machine", job.folder));
+        return all(format!("{asked:?} is not a folder on this machine"));
     }
     let torrents = match scan::read_client(client_dir) {
         Ok((torrents, _)) => torrents,
@@ -286,7 +387,7 @@ pub fn place(client_dir: &Path, job: &Job) -> Vec<Placed> {
             .err()
             .map(|e| format!("{e:#}")),
     };
-    job.files.iter().map(one).collect()
+    files.iter().map(one).collect()
 }
 
 pub struct Options {
@@ -317,6 +418,133 @@ async fn tell(http: &reqwest::Client, server: &str, outcome: &Outcome) -> Result
     scan::send(request, server).await.map(drop)
 }
 
+/// How often the helper says it is still at a long job.
+const BEAT: Duration = Duration::from_secs(1);
+
+/// Read two files on a thread of its own, telling the server meanwhile how far it is.
+async fn compare(
+    http: &reqwest::Client,
+    opts: &Options,
+    tickets: &Arc<Mutex<Tickets>>,
+    id: u64,
+    (a, b): (Source, Source),
+) -> Done {
+    let server = opts.server.trim_end_matches('/');
+    let read = Arc::new(AtomicU64::new(0));
+    let (dir, held, seen) = (opts.client_dir.clone(), tickets.clone(), read.clone());
+    let mut reading =
+        tokio::task::spawn_blocking(move || copies::compare(&dir, &a, &b, &held, &seen));
+    let compared = loop {
+        tokio::select! {
+            ended = &mut reading => break ended,
+            () = tokio::time::sleep(BEAT) => {
+                let bytes = read.load(Ordering::Relaxed);
+                let request = http
+                    .post(format!("{server}/api/agent/beat"))
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(serde_json::to_vec(&Beat { id, bytes }).unwrap_or_default());
+                // A beat that is lost is made up for by the next.
+                let _ = scan::send(request, server).await;
+            }
+        }
+    };
+    match compared {
+        Ok(Ok(Compared::Same(ticket))) => Done::Same { ticket },
+        Ok(Ok(Compared::Differ(at))) => Done::Differ { at },
+        Ok(Err(fault)) => Done::Failed {
+            error: format!("{:#}", fault.why),
+            side: fault.side,
+        },
+        Err(e) => failed(anyhow::anyhow!("the helper broke off: {e}")),
+    }
+}
+
+fn failed(e: anyhow::Error) -> Done {
+    Done::Failed {
+        error: format!("{e:#}"),
+        side: None,
+    }
+}
+
+/// Do one job on this machine, saying on the terminal what was done.
+async fn work(
+    http: &reqwest::Client,
+    opts: &Options,
+    tickets: &Arc<Mutex<Tickets>>,
+    job: Job,
+) -> Done {
+    match job.work {
+        Work::Place { folder, files } => {
+            let (dir, at, asked) = (opts.client_dir.clone(), folder.clone(), files.clone());
+            let placed = tokio::task::spawn_blocking(move || place(&dir, &at, &asked)).await;
+            let placed = match placed {
+                Ok(placed) => placed,
+                Err(e) => return failed(anyhow::anyhow!("the helper broke off: {e}")),
+            };
+            for (asked, placed) in files.iter().zip(&placed) {
+                let at = Path::new(&folder).join(&asked.dest);
+                match (&placed.error, &asked.from) {
+                    (None, Some(_)) => println!("Your copy now also serves {}", at.display()),
+                    (None, None) => {}
+                    (Some(why), Some(_)) => eprintln!("Not placed: {}: {why}", at.display()),
+                    (Some(why), None) => eprintln!("Padding not made: {}: {why}", at.display()),
+                }
+            }
+            Done::Placed { files: placed }
+        }
+        Work::Compare { a, b } => compare(http, opts, tickets, job.id, (a, b)).await,
+        Work::Share { ticket, give } => {
+            let held = tickets.clone();
+            let shared = tokio::task::spawn_blocking(move || copies::share(&held, ticket, give));
+            match shared.await {
+                Ok(Ok((kept, given))) => {
+                    println!(
+                        "{} is now a second name for {}",
+                        given.display(),
+                        kept.display()
+                    );
+                    Done::Ok
+                }
+                Ok(Err(e)) => failed(e),
+                Err(e) => failed(anyhow::anyhow!("the helper broke off: {e}")),
+            }
+        }
+        Work::Remove {
+            ticket,
+            which,
+            trash,
+        } => {
+            let held = tickets.clone();
+            let removed =
+                tokio::task::spawn_blocking(move || copies::remove(&held, ticket, which, trash));
+            match removed.await {
+                Ok(Ok((kept, gone))) => {
+                    let how = if trash {
+                        "Moved to the Trash"
+                    } else {
+                        "Deleted"
+                    };
+                    println!("{how}: {} (the same as {})", gone.display(), kept.display());
+                    Done::Ok
+                }
+                Ok(Err(e)) => failed(e),
+                Err(e) => failed(anyhow::anyhow!("the helper broke off: {e}")),
+            }
+        }
+        Work::Scan => {
+            let scan = scan::Options {
+                server: opts.server.trim_end_matches('/').to_string(),
+                client_dir: opts.client_dir.clone(),
+                dry_run: false,
+            };
+            match scan::run(&scan).await {
+                Ok(()) => Done::Ok,
+                Err(e) => failed(e),
+            }
+        }
+    }
+}
+
 /// `bbt-server agent`: tell bbt what is on the disks, then wait for work from it
 /// until stopped.
 pub async fn run(opts: &Options) -> Result<()> {
@@ -335,6 +563,8 @@ pub async fn run(opts: &Options) -> Result<()> {
         eprintln!("The scan didn't go through: {e:#}");
     }
     println!("Waiting for work from bbt at {server}. Ctrl-C stops it.");
+    // Pairs of files this run of the helper read and found the same.
+    let tickets = Arc::new(Mutex::new(Tickets::default()));
     let mut reached = true;
     loop {
         let job = match ask(&http, server).await {
@@ -355,18 +585,12 @@ pub async fn run(opts: &Options) -> Result<()> {
             }
         };
         let Some(job) = job else { continue };
-        let (dir, work) = (opts.client_dir.clone(), job.clone());
-        let files = tokio::task::spawn_blocking(move || place(&dir, &work)).await?;
-        for (asked, placed) in job.files.iter().zip(&files) {
-            let at = Path::new(&job.folder).join(&asked.dest);
-            match (&placed.error, &asked.from) {
-                (None, Some(_)) => println!("Your copy now also serves {}", at.display()),
-                (None, None) => {}
-                (Some(why), Some(_)) => eprintln!("Not placed: {}: {why}", at.display()),
-                (Some(why), None) => eprintln!("Padding not made: {}: {why}", at.display()),
-            }
+        let id = job.id;
+        let done = work(&http, opts, &tickets, job).await;
+        if let Done::Failed { error, .. } = &done {
+            eprintln!("Not done: {error}");
         }
-        let outcome = Outcome { id: job.id, files };
+        let outcome = Outcome { id, done };
         let mut tries = 0;
         while let Err(e) = tell(&http, server, &outcome).await {
             tries += 1;
@@ -395,6 +619,13 @@ mod tests {
         }
     }
 
+    fn work(idx: u32) -> Work {
+        Work::Place {
+            folder: "/dl".into(),
+            files: vec![job_file(idx)],
+        }
+    }
+
     #[tokio::test]
     async fn hands_a_job_to_the_helper_and_hears_back() {
         let board = std::sync::Arc::new(Board::default());
@@ -402,25 +633,29 @@ mod tests {
         let helper = board.clone();
         let asked = tokio::spawn(async move {
             let job = helper.next(WAIT).await.unwrap();
-            assert_eq!((job.folder.as_str(), job.files.len()), ("/dl", 1));
-            let files = vec![Placed {
-                idx: job.files[0].idx,
-                error: Some("no".into()),
-            }];
-            assert!(helper.done(Outcome { id: job.id, files }));
+            assert_eq!(job.work, work(4));
+            let done = Done::Failed {
+                error: "no".into(),
+                side: None,
+            };
+            assert!(helper.done(Outcome { id: job.id, done }));
             // Nobody waits for a job twice, or for one that never was.
             assert!(!helper.done(Outcome {
                 id: job.id,
-                files: vec![]
+                done: Done::Ok
+            }));
+            assert!(!helper.beat(&Beat {
+                id: job.id,
+                bytes: 1
             }));
         });
-        let placed = board.run("/dl".into(), vec![job_file(4)], WAIT).await;
+        let done = board.run(work(4), WAIT).await;
         assert_eq!(
-            placed.unwrap(),
-            [Placed {
-                idx: 4,
-                error: Some("no".into())
-            }]
+            done.unwrap(),
+            Done::Failed {
+                error: "no".into(),
+                side: None
+            }
         );
         asked.await.unwrap();
         // It asked a moment ago, so it is taken to be there still.
@@ -432,17 +667,78 @@ mod tests {
         let board = Board::default();
         let short = Duration::from_millis(30);
         // Nobody asks: the job is taken back off the board.
-        let away = board.run("/dl".into(), vec![job_file(0)], short).await;
+        let away = board.run(work(0), short).await;
         assert_eq!(away, Err(Missed::Away));
         assert_eq!(board.next(short).await, None);
         // Somebody takes it and says nothing.
         let (ran, taken) = tokio::join!(
-            board.run("/dl".into(), vec![job_file(1)], Duration::from_millis(200)),
+            board.run(work(1), Duration::from_millis(200)),
             board.next(WAIT)
         );
-        assert_eq!(taken.unwrap().files[0].idx, 1);
+        assert_eq!(taken.unwrap().work, work(1));
         assert_eq!(ran, Err(Missed::Silent));
         assert!(Missed::Away.to_string().contains("bbt-server agent"));
+    }
+
+    #[tokio::test]
+    async fn waits_for_a_helper_that_says_it_is_still_at_it() {
+        let board = std::sync::Arc::new(Board::default());
+        let helper = board.clone();
+        let read = Arc::new(AtomicU64::new(0));
+        let wait = Duration::from_millis(100);
+        // The job takes four times the wait, and the helper says so all along.
+        tokio::spawn(async move {
+            let job = helper.next(WAIT).await.unwrap();
+            for bytes in 1..=8 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(helper.beat(&Beat { id: job.id, bytes }));
+            }
+            let done = Done::Same { ticket: 7 };
+            assert!(helper.done(Outcome { id: job.id, done }));
+        });
+        let asked = Work::Compare {
+            a: Source {
+                hash: "a".into(),
+                idx: 0,
+            },
+            b: Source {
+                hash: "b".into(),
+                idx: 1,
+            },
+        };
+        let done = board.run_watched(asked, wait, read.clone()).await;
+        assert_eq!(done, Ok(Done::Same { ticket: 7 }));
+        assert_eq!(read.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn work_goes_over_the_wire_by_name() {
+        let job = Job {
+            id: 3,
+            work: Work::Remove {
+                ticket: 9,
+                which: Side::B,
+                trash: true,
+            },
+        };
+        let sent = serde_json::to_value(&job).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({ "id": 3,
+                "work": { "kind": "remove", "ticket": 9, "which": "b", "trash": true } })
+        );
+        assert_eq!(serde_json::from_value::<Job>(sent).unwrap(), job);
+        let said = serde_json::json!({ "id": 3, "done": { "kind": "failed", "error": "no" } });
+        let outcome: Outcome = serde_json::from_value(said).unwrap();
+        assert_eq!(
+            outcome.done,
+            Done::Failed {
+                error: "no".into(),
+                side: None
+            }
+        );
+        let scan = serde_json::to_value(Work::Scan).unwrap();
+        assert_eq!(scan, serde_json::json!({ "kind": "scan" }));
     }
 
     #[tokio::test]
@@ -481,12 +777,8 @@ mod tests {
         std::fs::File::create(path).unwrap().set_len(len).unwrap();
     }
 
-    fn job(folder: &Path, files: Vec<Place>) -> Job {
-        Job {
-            id: 1,
-            folder: folder.to_str().unwrap().into(),
-            files,
-        }
+    fn place_in(client: &Path, folder: &Path, files: &[Place]) -> Vec<Placed> {
+        place(client, folder.to_str().unwrap(), files)
     }
 
     #[test]
@@ -532,7 +824,7 @@ mod tests {
             ),
             ask("New/pad", MAX_ZEROS + 1, None),
         ];
-        let placed = place(&client, &job(&dl, asked));
+        let placed = place_in(&client, &dl, &asked);
         let why: Vec<&str> = placed
             .iter()
             .map(|p| p.error.as_deref().expect("refused"))
@@ -555,12 +847,12 @@ mod tests {
             5
         );
         // A folder that is not one, and a client whose records are not there.
-        let nowhere = Job {
-            folder: "dl".into(),
-            ..job(&dl, vec![ask("x", 1, None)])
-        };
-        assert!(place(&client, &nowhere)[0].error.is_some());
-        let lost = place(&tmp.path().join("none"), &job(&dl, vec![ask("x", 1, None)]));
+        assert!(
+            place(&client, "dl", &[ask("x", 1, None)])[0]
+                .error
+                .is_some()
+        );
+        let lost = place_in(&tmp.path().join("none"), &dl, &[ask("x", 1, None)]);
         assert!(lost[0].error.as_deref().unwrap().contains("records"));
     }
 
@@ -576,7 +868,7 @@ mod tests {
             size_bytes: 300_000,
             from: Some(Source { hash, idx: 0 }),
         }];
-        let placed = place(&client, &job(&dl, asked));
+        let placed = place_in(&client, &dl, &asked);
         assert_eq!(
             placed[0].error.as_deref(),
             Some("Transmission has not finished it")
@@ -595,7 +887,7 @@ mod tests {
             size_bytes: 77,
             from: None,
         }];
-        let placed = place(&client, &job(&dl, asked));
+        let placed = place_in(&client, &dl, &asked);
         assert_eq!(
             placed,
             [Placed {
@@ -626,8 +918,7 @@ mod tests {
             size_bytes: 300_000,
             from: Some(Source { hash, idx: 0 }),
         }];
-        let work = job(&dl, asked);
-        assert_eq!(place(&client, &work)[0].error, None);
+        assert_eq!(place_in(&client, &dl, &asked)[0].error, None);
         let new = dl.join("New/sub/a.mkv");
         assert_eq!(std::fs::read(&new).unwrap(), content);
         // Writing to the new name leaves your copy as it was.
@@ -637,7 +928,7 @@ mod tests {
         assert_eq!(std::fs::read(&old).unwrap(), content);
         assert_eq!(mode(&old), 0o444);
         // Asked again, it is there already and stays.
-        let again = place(&client, &work);
+        let again = place_in(&client, &dl, &asked);
         assert!(
             again[0]
                 .error

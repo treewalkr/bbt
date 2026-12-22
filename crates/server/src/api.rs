@@ -3,6 +3,7 @@
 use crate::agent;
 use crate::catalog::{Applied, Report};
 use crate::config::{self, Config};
+use crate::dedup;
 use crate::hosts;
 use crate::images::ImageCache;
 use crate::metainfo::{self, Metainfo};
@@ -44,12 +45,14 @@ pub struct AppState {
     /// Posters and screenshots, saved next to the database.
     images: Arc<ImageCache>,
     /// The .torrent file of every torrent in the catalog, next to the database.
-    torrents_dir: std::path::PathBuf,
+    pub(crate) torrents_dir: std::path::PathBuf,
     /// The torrent client's remote control. `None`: downloads are saved as files for
     /// its watch folder, and no file can be left out.
-    transmission: Option<Transmission>,
+    pub(crate) transmission: Option<Transmission>,
     /// Work waiting for `bbt-server agent`, which can reach the disks.
-    agent: agent::Board,
+    pub(crate) agent: agent::Board,
+    /// Freeing the room of files held twice: the run in hand, or the last one.
+    pub(crate) dedup: dedup::Runs,
 }
 
 impl AppState {
@@ -103,6 +106,7 @@ impl AppState {
             torrents_dir,
             transmission,
             agent: agent::Board::default(),
+            dedup: dedup::Runs::default(),
             db_path: db_path.into(),
             store: Mutex::new(Store::open(db_path)?),
             sync_lock: Mutex::new(()),
@@ -151,6 +155,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/now", get(now_summary))
         .route("/api/agent/next", post(agent_next))
         .route("/api/agent/done", post(agent_done))
+        .route("/api/agent/beat", post(agent_beat))
+        .route("/api/agent/scan", post(agent_scan))
+        .route("/api/dedup", get(dedup_page).post(dedup_start))
+        .route("/api/dedup/stop", post(dedup_stop))
         .route("/api/catalog", get(catalog))
         .route("/api/catalog/known", get(catalog_known))
         .route(
@@ -1350,8 +1358,16 @@ async fn send_with_copies(
                     });
                 }
             }
-            let ran = s.agent.run(layout.folder, work, AGENT_WAIT).await;
-            ran.map_err(|e| e.to_string())
+            let place = agent::Work::Place {
+                folder: layout.folder,
+                files: work,
+            };
+            match s.agent.run(place, AGENT_WAIT).await {
+                Ok(agent::Done::Placed { files }) => Ok(files),
+                Ok(agent::Done::Failed { error, .. }) => Err(error),
+                Ok(_) => Err(agent::Missed::Silent.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
         }
     };
     let (mut used, mut failed) = (Vec::new(), Vec::new());
@@ -1468,6 +1484,139 @@ async fn agent_done(
     Json(json!({ "heard": s.agent.done(outcome) }))
 }
 
+/// `bbt-server agent` says it is still at a job, and how far it has read.
+async fn agent_beat(State(s): State<Arc<AppState>>, Json(beat): Json<agent::Beat>) -> Json<Value> {
+    Json(json!({ "heard": s.agent.beat(&beat) }))
+}
+
+const HELPER_AWAY: &str = "bbt's helper isn't running. Start it on the Mac that has Transmission \
+                           (bbt-server agent).";
+/// How long a look at the disks may take.
+const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Have the helper look at the disks again, and wait for what it found.
+async fn agent_scan(
+    State(s): State<Arc<AppState>>,
+    Json(AgentAsk {}): Json<AgentAsk>,
+) -> ApiResult<Value> {
+    if !s.agent.on() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            HELPER_AWAY.into(),
+        ));
+    }
+    match s.agent.run(agent::Work::Scan, SCAN_WAIT).await {
+        Ok(agent::Done::Ok) => Ok(Json(json!({ "scanned": true }))),
+        Ok(agent::Done::Failed { error, .. }) => Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!("bbt's helper could not look at the disks: {error}."),
+        )),
+        _ => Err(ApiError(
+            StatusCode::GATEWAY_TIMEOUT,
+            "bbt's helper took the work and never said how it went.".into(),
+        )),
+    }
+}
+
+/// The files held twice, and what the client says of their torrents now.
+async fn held_twice(s: &AppState) -> Result<(Vec<dedup::Group>, Value, Value), ApiError> {
+    let (dups, volumes) = {
+        let store = s.store.lock().await;
+        (store.duplicates()?, store.catalog()?.volumes)
+    };
+    let mut hashes: Vec<String> = (dups.groups.iter())
+        .flat_map(|g| g.files.iter().map(|f| f.hash.clone()))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    let (client, doings) = match &s.transmission {
+        None => (json!({ "on": false }), None),
+        Some(client) => match tokio::time::timeout(CLIENT_WAIT, client.doings(&hashes)).await {
+            Ok(Ok(doings)) => (json!({ "on": true }), Some(doings)),
+            Ok(Err(e)) => (json!({ "on": true, "error": e.to_string() }), None),
+            Err(_) => {
+                let e = transmission::Error::Unreachable.to_string();
+                (json!({ "on": true, "error": e }), None)
+            }
+        },
+    };
+    let totals = json!({
+        "group_count": dups.group_count,
+        "extra_bytes": dups.extra_bytes,
+        "proved_bytes": dups.proved_bytes,
+    });
+    Ok((
+        dedup::plan(&dups, &volumes, doings.as_deref()),
+        client,
+        totals,
+    ))
+}
+
+/// The files held twice, what bbt may do with each, and how the run in hand (or the
+/// last one) is going.
+async fn dedup_page(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    let (groups, client, mut v) = held_twice(&s).await?;
+    v["groups"] = serde_json::to_value(groups).map_err(|e| anyhow::anyhow!(e))?;
+    v["transmission"] = client;
+    v["agent"] = json!({ "on": s.agent.on() });
+    v["run"] = serde_json::to_value(s.dedup.status()).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct DedupBody {
+    /// Removed copies go to the Trash. False: they are deleted for good.
+    #[serde(default = "yes")]
+    trash: bool,
+    items: Vec<dedup::Item>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Free the room of the chosen files held twice, apart from this request.
+async fn dedup_start(
+    State(s): State<Arc<AppState>>,
+    Json(body): Json<DedupBody>,
+) -> ApiResult<Value> {
+    if s.transmission.is_none() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Transmission's address is not set (TRANSMISSION_RPC_URL in .env).".into(),
+        ));
+    }
+    if !s.agent.on() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            HELPER_AWAY.into(),
+        ));
+    }
+    let (groups, client, _) = held_twice(&s).await?;
+    if let Some(why) = client["error"].as_str() {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, why.to_string()));
+    }
+    let steps =
+        dedup::steps(&groups, &body.items).map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+    let now = chrono::Utc::now().timestamp();
+    if !s.dedup.begin(steps, body.trash, now) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "bbt is already working through a list. Wait for it to finish.".into(),
+        ));
+    }
+    tokio::spawn(dedup::run(s.clone()));
+    Ok(Json(json!({ "run": s.dedup.status() })))
+}
+
+/// Stop after the pair in hand.
+async fn dedup_stop(
+    State(s): State<Arc<AppState>>,
+    Json(AgentAsk {}): Json<AgentAsk>,
+) -> Json<Value> {
+    Json(json!({ "stopping": s.dedup.stop() }))
+}
+
 /// The .torrent file kept by the check, for the browser to save: the way round a
 /// torrent client that isn't answering. No tracker request.
 async fn kept_file(
@@ -1570,7 +1719,11 @@ async fn catalog_scan(
     Json(report): Json<Report>,
 ) -> ApiResult<Applied> {
     let now = chrono::Utc::now().timestamp();
-    Ok(Json(s.store.lock().await.apply_report(&report, now)?))
+    let applied = s.store.lock().await.apply_report(&report, now)?;
+    // The helper has just read the client's records: a good moment to see that the
+    // client still leaves out what bbt removed.
+    dedup::keep_unwanted(&s, now, &mut dedup::Steady::new()).await;
+    Ok(Json(applied))
 }
 
 /// What waits and what runs at this moment: tracker requests, downloads, and how
@@ -2729,8 +2882,23 @@ mod tests {
     /// Stands in for `bbt-server agent`: takes each job over the API, keeps it, and
     /// says every file went the way `error` says.
     fn helper(app: &Router, error: Option<&str>) -> Arc<std::sync::Mutex<Vec<Value>>> {
+        let error = error.map(str::to_string);
+        helper_saying(app, move |job| {
+            let files: Vec<Value> = (job["work"]["files"].as_array().unwrap().iter())
+                .map(|f| json!({ "idx": f["idx"], "error": error }))
+                .collect();
+            json!({ "kind": "placed", "files": files })
+        })
+    }
+
+    /// Stands in for `bbt-server agent`: takes each job over the API, keeps it, and
+    /// says of each what `done` makes of it.
+    fn helper_saying(
+        app: &Router,
+        done: impl Fn(&Value) -> Value + Send + 'static,
+    ) -> Arc<std::sync::Mutex<Vec<Value>>> {
         let jobs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (app, seen, error) = (app.clone(), jobs.clone(), error.map(str::to_string));
+        let (app, seen) = (app.clone(), jobs.clone());
         tokio::spawn(async move {
             loop {
                 let (st, v) = call(&app, "POST", "/api/agent/next", Some(json!({}))).await;
@@ -2739,12 +2907,9 @@ mod tests {
                 if job.is_null() {
                     continue;
                 }
-                let files: Vec<Value> = (job["files"].as_array().unwrap().iter())
-                    .map(|f| json!({ "idx": f["idx"], "error": error }))
-                    .collect();
-                let done = json!({ "id": job["id"], "files": files });
+                let said = json!({ "id": job["id"], "done": done(&job) });
                 seen.lock().unwrap().push(job);
-                let (_, v) = call(&app, "POST", "/api/agent/done", Some(done)).await;
+                let (_, v) = call(&app, "POST", "/api/agent/done", Some(said)).await;
                 assert_eq!(v["heard"], true);
             }
         });
@@ -2875,11 +3040,11 @@ mod tests {
         // padding that shares its last piece.
         assert_eq!(
             jobs.lock().unwrap()[0],
-            json!({ "id": 1, "folder": "/dl", "files": [
+            json!({ "id": 1, "work": { "kind": "place", "folder": "/dl", "files": [
                 { "idx": 0, "dest": "New/a.mkv", "size_bytes": BIG,
                   "from": { "hash": old_meta.info_hash, "idx": 0 } },
                 { "idx": 1, "dest": "New/.pad/1", "size_bytes": 28, "from": null },
-            ] })
+            ] } })
         );
         // The client found it good: the two files are noted as sharing their room.
         let shared = async || {
@@ -2963,7 +3128,10 @@ mod tests {
             "{v}"
         );
         assert_eq!(
-            jobs.lock().unwrap()[0]["files"].as_array().unwrap().len(),
+            jobs.lock().unwrap()[0]["work"]["files"]
+                .as_array()
+                .unwrap()
+                .len(),
             2
         );
         let noted = async || {
@@ -3176,5 +3344,432 @@ mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "not a .torrent file");
         assert!(!dir.path().join("torrents").exists());
+    }
+
+    /// A server whose catalog holds one-file torrents of `BIG` bytes each, named as
+    /// given and saved on the drive at the mount beside the name, all of which the
+    /// client has. Returns their info-hashes.
+    async fn twice_app(
+        client: Transmission,
+        fake: &transmission::testing::Fake,
+        held: &[(&str, &str)],
+    ) -> (Router, Arc<AppState>, tempfile::TempDir, Vec<String>) {
+        use crate::catalog::{TorrentSeen, VolumeSeen};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let state = AppState::build(path.to_str().unwrap(), None, NO_GAPS, Some(client)).unwrap();
+        let mut hashes = Vec::new();
+        let mut torrents = Vec::new();
+        for (n, (name, mount)) in held.iter().enumerate() {
+            // The same bytes under each name, a letter apart per pair so sizes differ.
+            let size = BIG + (n as u64 / 2);
+            let file = metainfo::testing::torrent(name, &[], size);
+            let meta = metainfo::parse(&file).unwrap();
+            keep_torrent_file(&state, &meta, &file, None).await.unwrap();
+            torrents.push(TorrentSeen {
+                hash: meta.info_hash.clone(),
+                mount: (*mount).into(),
+                path: format!("{}/dl/{name}", mount.trim_end_matches('/')),
+                added_at: Some(100 + n as i64),
+                complete: true,
+                unfinished: Some(vec![]),
+                missing: Some(vec![]),
+                ..Default::default()
+            });
+            hashes.push(meta.info_hash);
+        }
+        let drive = |mount: &str, fs: &str| VolumeSeen {
+            mount: mount.into(),
+            name: if mount == "/" {
+                "Macintosh HD"
+            } else {
+                "Touch"
+            }
+            .into(),
+            connected: true,
+            fs: Some(fs.into()),
+            writable: Some(true),
+            ..Default::default()
+        };
+        let report = Report {
+            unread: vec![],
+            volumes: vec![drive("/", "APFS"), drive("/Volumes/Touch", "ExFAT")],
+            torrents,
+        };
+        state.store.lock().await.apply_report(&report, 400).unwrap();
+        *fake.has.lock().unwrap() = hashes.clone();
+        (router(state.clone()), state, dir, hashes)
+    }
+
+    async fn run_ended(app: &Router) -> Value {
+        let mut last = Value::Null;
+        until("the run ends", async || {
+            last = call(app, "GET", "/api/dedup", None).await.1;
+            last["run"]["running"] == false
+        })
+        .await;
+        last
+    }
+
+    #[tokio::test]
+    async fn frees_the_room_of_files_held_twice() {
+        let (fake, client) = transmission::testing::start().await;
+        let held = [
+            ("mac-1.mkv", "/"),
+            ("mac-2.mkv", "/"),
+            ("touch-1.mkv", "/Volumes/Touch"),
+            ("touch-2.mkv", "/Volumes/Touch"),
+            ("other-1.mkv", "/Volumes/Touch"),
+            ("other-2.mkv", "/Volumes/Touch"),
+        ];
+        let (app, state, _dir, h) = twice_app(client, &fake, &held).await;
+        let key = |n: usize| json!({ "hash": h[n], "idx": 0 });
+        let (st, v) = call(&app, "GET", "/api/dedup", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!((&v["group_count"], &v["run"]), (&json!(3), &Value::Null));
+        assert_eq!(v["agent"], json!({ "on": false }));
+        assert_eq!(v["transmission"], json!({ "on": true }));
+        let group = |v: &Value, name: &str| {
+            let groups = v["groups"].as_array().unwrap();
+            let has = |g: &&Value| {
+                g["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["path"] == name)
+            };
+            groups.iter().find(has).cloned().unwrap_or(Value::Null)
+        };
+        let mac = group(&v, "mac-1.mkv");
+        assert_eq!((&mac["share"], &mac["keep"]), (&json!(true), &json!([])));
+        assert_eq!(mac["files"][0]["doing"], "seeding");
+        assert_eq!(mac["files"][0]["uploaded"], 9000);
+        assert_eq!(mac["files"][0]["at"], "/dl/mac-1.mkv");
+        let touch = group(&v, "touch-1.mkv");
+        assert_eq!(
+            (&touch["share"], &touch["keep"], &touch["files"][0]["drive"]),
+            (&json!(false), &json!([0, 1]), &json!("Touch"))
+        );
+        let asked = json!({ "items": [
+            { "keep": key(0), "action": "share" },
+            { "keep": key(3), "action": "remove" },
+            { "keep": key(4), "action": "remove" },
+        ] });
+        // Nothing without the helper, and nothing a group doesn't allow.
+        let (st, v) = call(&app, "POST", "/api/dedup", Some(asked.clone())).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("bbt-server agent"));
+        // The helper finds the third pair to differ, and the rest the same.
+        let differs = h[5].clone();
+        let jobs = helper_saying(&app, move |job| match job["work"]["kind"].as_str() {
+            Some("compare") if job["work"]["b"]["hash"] == differs.as_str() => {
+                json!({ "kind": "differ", "at": 4096 })
+            }
+            Some("compare") => json!({ "kind": "same", "ticket": job["id"] }),
+            _ => json!({ "kind": "ok" }),
+        });
+        until("the helper asks for work", async || state.agent.on()).await;
+        for wrong in [
+            json!({ "items": [{ "keep": key(0), "action": "remove" }] }),
+            json!({ "items": [{ "keep": key(2), "action": "share" }] }),
+            json!({ "items": [] }),
+        ] {
+            let (st, v) = call(&app, "POST", "/api/dedup", Some(wrong.clone())).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{wrong} {v}");
+        }
+        assert!(jobs.lock().unwrap().is_empty());
+        let (st, v) = call(&app, "POST", "/api/dedup", Some(asked)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["run"]["trash"], true);
+        let v = run_ended(&app).await;
+        let steps = v["run"]["steps"].as_array().unwrap();
+        let ended: Vec<(&str, &str, bool)> = (steps.iter())
+            .map(|s| {
+                (
+                    s["name"].as_str().unwrap(),
+                    s["state"].as_str().unwrap(),
+                    s["gone"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                ("mac-2.mkv", "done", false),
+                ("touch-1.mkv", "done", true),
+                ("other-2.mkv", "differ", false)
+            ]
+        );
+        assert_eq!(steps[2]["differ_at"], 4096);
+        assert_eq!(steps[1]["drive"], "Touch");
+        // What the helper was asked, in order: read, then act, and at the end look
+        // at the disks again. The pair that differs is only read.
+        let kinds: Vec<String> = (jobs.lock().unwrap().iter())
+            .map(|j| j["work"]["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["compare", "share", "compare", "remove", "compare", "scan"]
+        );
+        let job = |n: usize| jobs.lock().unwrap()[n]["work"].clone();
+        assert_eq!((&job(0)["a"], &job(0)["b"]), (&key(0), &key(1)));
+        assert_eq!(job(1)["give"], "b");
+        assert_eq!((&job(2)["a"], &job(2)["b"]), (&key(3), &key(2)));
+        assert_eq!(
+            job(3),
+            json!({ "kind": "remove", "ticket": jobs.lock().unwrap()[2]["id"],
+                    "which": "b", "trash": true })
+        );
+        // The client was told to forget the torrent whose only file went, before
+        // the file was removed, and nothing else.
+        let calls = fake.calls.lock().unwrap().clone();
+        let told: Vec<&Value> = (calls.iter())
+            .filter(|c| c["method"] != "torrent-get")
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["method"], "torrent-remove");
+        assert_eq!(
+            told[0]["arguments"],
+            json!({ "ids": [h[2]], "delete-local-data": false })
+        );
+        // Nothing is held twice any more: one pair shares, one is down to a copy,
+        // and one is known to be two files.
+        assert_eq!(v["group_count"], 0);
+        let store = state.store.lock().await;
+        let count = |sql: &str| {
+            store
+                .conn
+                .query_row(sql, [], |r| r.get::<_, u32>(0))
+                .unwrap()
+        };
+        assert_eq!(count("SELECT COUNT(*) FROM shared_files"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM unlike_files"), 1);
+        // The torrent that lost its only file left the client: nothing to watch over.
+        assert_eq!(count("SELECT COUNT(*) FROM removed_files"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM held WHERE NOT in_client"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_that_holds_more_keeps_the_rest() {
+        let (fake, client) = transmission::testing::start().await;
+        let held = [("one.mkv", "/Volumes/Touch"), ("two.mkv", "/Volumes/Touch")];
+        let (app, state, _dir, h) = twice_app(client, &fake, &held).await;
+        // The client says each torrent has a second file that is asked for.
+        *fake.wanted.lock().unwrap() = vec![true, true];
+        helper_saying(&app, |job| match job["work"]["kind"].as_str() {
+            Some("compare") => json!({ "kind": "same", "ticket": 1 }),
+            _ => json!({ "kind": "ok" }),
+        });
+        until("the helper asks for work", async || state.agent.on()).await;
+        let asked = json!({ "trash": false, "items": [
+            { "keep": { "hash": h[0], "idx": 0 }, "action": "remove" } ] });
+        let (st, v) = call(&app, "POST", "/api/dedup", Some(asked)).await;
+        assert_eq!((st, &v["run"]["trash"]), (StatusCode::OK, &json!(false)));
+        let v = run_ended(&app).await;
+        let step = &v["run"]["steps"][0];
+        assert_eq!(
+            (&step["state"], &step["gone"]),
+            (&json!("done"), &json!(false))
+        );
+        let calls = fake.calls.lock().unwrap().clone();
+        let set = calls.iter().find(|c| c["method"] == "torrent-set").unwrap();
+        assert_eq!(
+            set["arguments"],
+            json!({ "ids": [h[1]], "files-unwanted": [0] })
+        );
+        assert!(!fake.methods().contains(&"torrent-remove".to_string()));
+        assert!(
+            state
+                .store
+                .lock()
+                .await
+                .catalog()
+                .unwrap()
+                .held
+                .iter()
+                .all(|t| t.in_client)
+        );
+        // Killed before it wrote that down, the client comes back wanting the file
+        // (the stand-in never stopped saying so). The next scan has bbt tell it again.
+        let told = || {
+            let calls = fake.calls.lock().unwrap();
+            calls
+                .iter()
+                .filter(|c| c["method"] == "torrent-set")
+                .count()
+        };
+        let seen = |unwanted: Value| {
+            json!({
+                "volumes": [{"mount": "/Volumes/Touch", "name": "Touch", "connected": true}],
+                "torrents": [{"hash": h[1], "mount": "/Volumes/Touch", "path": "/Volumes/Touch/dl/two.mkv",
+                    "complete": true, "unfinished": [], "missing": [0], "unwanted": unwanted}],
+            })
+        };
+        assert_eq!(told(), 1);
+        let (st, _) = call(&app, "POST", "/api/catalog/scan", Some(seen(json!([])))).await;
+        assert_eq!((st, told()), (StatusCode::OK, 2));
+        let last = fake.calls.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            last["arguments"],
+            json!({ "ids": [h[1]], "files-unwanted": [0] })
+        );
+        assert_eq!(
+            state.store.lock().await.removed_unnoted().unwrap(),
+            [(h[1].clone(), 0)]
+        );
+        // Between scans bbt asks by the minute, and says it again while the client has
+        // it wrong.
+        let now = chrono::Utc::now().timestamp();
+        let mut steady = dedup::Steady::new();
+        dedup::keep_unwanted(&state, now, &mut steady).await;
+        assert_eq!((told(), steady.len()), (3, 0));
+        // The client leaves the file out: the count starts, and starts anew whenever
+        // the client forgets or doesn't answer.
+        *fake.wanted.lock().unwrap() = vec![false, true];
+        dedup::keep_unwanted(&state, now + 60, &mut steady).await;
+        dedup::keep_unwanted(&state, now + 900, &mut steady).await;
+        assert_eq!((told(), steady.len()), (3, 1));
+        *fake.refuses.lock().unwrap() = Some("torrent-get".into());
+        dedup::keep_unwanted(&state, now + 960, &mut steady).await;
+        assert!(steady.is_empty());
+        *fake.refuses.lock().unwrap() = None;
+        dedup::keep_unwanted(&state, now + 1020, &mut steady).await;
+        dedup::keep_unwanted(&state, now + 1919, &mut steady).await;
+        let unnoted = async || state.store.lock().await.removed_unnoted().unwrap();
+        assert_eq!((steady.len(), unnoted().await.len()), (1, 1));
+        // A quarter of an hour of that, and the client has it in its records.
+        dedup::keep_unwanted(&state, now + 1920, &mut steady).await;
+        assert_eq!((told(), steady.len(), unnoted().await.len()), (3, 0, 0));
+        // A scan that finds it written there settles it at once.
+        let mut store = state.store.lock().await;
+        store.note_removed((&h[1], 0), false, now).unwrap();
+        drop(store);
+        assert_eq!(unnoted().await.len(), 1);
+        call(&app, "POST", "/api/catalog/scan", Some(seen(json!([0])))).await;
+        assert_eq!(told(), 3);
+        assert!(unnoted().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn puts_the_client_back_when_a_copy_can_not_be_removed() {
+        let (fake, client) = transmission::testing::start().await;
+        let held = [
+            ("one.mkv", "/Volumes/Touch"),
+            ("two.mkv", "/Volumes/Touch"),
+            ("three.mkv", "/Volumes/Touch"),
+            ("four.mkv", "/Volumes/Touch"),
+        ];
+        let (app, state, _dir, h) = twice_app(client, &fake, &held).await;
+        helper_saying(&app, |job| match job["work"]["kind"].as_str() {
+            Some("compare") => json!({ "kind": "same", "ticket": 1 }),
+            Some("remove") => json!({ "kind": "failed", "error": "the drive is full of sand" }),
+            _ => json!({ "kind": "ok" }),
+        });
+        until("the helper asks for work", async || state.agent.on()).await;
+        let asked = json!({ "items": [
+            { "keep": { "hash": h[0], "idx": 0 }, "action": "remove" } ] });
+        let (st, _) = call(&app, "POST", "/api/dedup", Some(asked)).await;
+        assert_eq!(st, StatusCode::OK);
+        let v = run_ended(&app).await;
+        let step = &v["run"]["steps"][0];
+        assert_eq!(step["state"], "failed");
+        let note = step["note"].as_str().unwrap();
+        assert!(
+            note.starts_with("The drive is full of sand. The copy is still on disk."),
+            "{note}"
+        );
+        assert!(note.contains("has the torrent again"), "{note}");
+        // Forgotten, then given back held, where it was.
+        let calls = fake.calls.lock().unwrap().clone();
+        let add = calls.iter().find(|c| c["method"] == "torrent-add").unwrap();
+        assert_eq!(
+            (
+                &add["arguments"]["paused"],
+                &add["arguments"]["download-dir"]
+            ),
+            (&json!(true), &json!("/dl"))
+        );
+        // Nothing changed in the catalog, and nothing was looked at again.
+        assert_eq!(v["group_count"], 2);
+        // The client turns the next one away: nothing is asked of the helper's hands.
+        *fake.refuses.lock().unwrap() = Some("torrent-remove".into());
+        let asked = json!({ "items": [
+            { "keep": { "hash": h[2], "idx": 0 }, "action": "remove" } ] });
+        call(&app, "POST", "/api/dedup", Some(asked)).await;
+        let v = run_ended(&app).await;
+        let step = &v["run"]["steps"][0];
+        assert_eq!(step["state"], "failed");
+        assert_eq!(step["note"], "Transmission said no: no.");
+        assert_eq!(v["group_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn stops_when_asked_and_when_the_helper_goes() {
+        let (fake, client) = transmission::testing::start().await;
+        let held = [
+            ("one.mkv", "/"),
+            ("two.mkv", "/"),
+            ("three.mkv", "/"),
+            ("four.mkv", "/"),
+        ];
+        let (app, state, _dir, h) = twice_app(client, &fake, &held).await;
+        let asked = json!({ "items": [
+            { "keep": { "hash": h[0], "idx": 0 }, "action": "share" },
+            { "keep": { "hash": h[2], "idx": 0 }, "action": "share" } ] });
+        // A helper that takes the first job and is never heard of again.
+        let taker = app.clone();
+        let took =
+            tokio::spawn(
+                async move { call(&taker, "POST", "/api/agent/next", Some(json!({}))).await },
+            );
+        until("the helper asks for work", async || state.agent.on()).await;
+        let (st, _) = call(&app, "POST", "/api/dedup", Some(asked.clone())).await;
+        assert_eq!(st, StatusCode::OK);
+        // One run at a time; and asked to stop, it says so.
+        let (st, _) = call(&app, "POST", "/api/dedup", Some(asked)).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let (_, v) = call(&app, "POST", "/api/dedup/stop", Some(json!({}))).await;
+        assert_eq!(v["stopping"], true);
+        took.await.unwrap();
+        let v = run_ended(&app).await;
+        let states: Vec<&str> = (v["run"]["steps"].as_array().unwrap().iter())
+            .map(|s| s["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, ["failed", "skipped"]);
+        assert!(
+            v["run"]["steps"][0]["note"]
+                .as_str()
+                .unwrap()
+                .contains("helper stopped")
+        );
+        assert_eq!(v["group_count"], 2);
+        let (_, v) = call(&app, "POST", "/api/dedup/stop", Some(json!({}))).await;
+        assert_eq!(v["stopping"], false);
+    }
+
+    #[tokio::test]
+    async fn has_the_helper_look_at_the_disks_again() {
+        let (app, _dir) = app().await;
+        let (st, v) = call(&app, "POST", "/api/agent/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("bbt-server agent"));
+        let jobs = helper_saying(&app, |_| json!({ "kind": "ok" }));
+        until("the helper asks for work", async || {
+            call(&app, "POST", "/api/agent/scan", Some(json!({})))
+                .await
+                .0
+                == StatusCode::OK
+        })
+        .await;
+        assert_eq!(jobs.lock().unwrap()[0]["work"], json!({ "kind": "scan" }));
+        // A beat for a job nobody waits for is not heard.
+        let (_, v) = call(
+            &app,
+            "POST",
+            "/api/agent/beat",
+            Some(json!({ "id": 99, "bytes": 5 })),
+        )
+        .await;
+        assert_eq!(v["heard"], false);
     }
 }

@@ -7,6 +7,8 @@ pub mod backfill;
 pub mod catalog;
 pub mod check;
 pub mod config;
+pub mod copies;
+pub mod dedup;
 pub mod evaluate;
 pub mod hosts;
 pub mod images;

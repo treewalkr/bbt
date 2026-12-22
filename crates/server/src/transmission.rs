@@ -87,6 +87,22 @@ pub struct FileState {
     pub have_bytes: u64,
 }
 
+/// What the client is doing with a torrent it has.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Doing {
+    pub hash: String,
+    /// The folder the torrent is saved in.
+    pub folder: String,
+    /// In a word or two.
+    pub doing: &'static str,
+    /// Stopped: neither downloading nor seeding, nor waiting to.
+    pub paused: bool,
+    /// Bytes it has sent to others, ever.
+    pub uploaded: u64,
+    /// For each file, in the torrent's order, whether it is asked for.
+    pub wanted: Vec<bool>,
+}
+
 /// The folder new torrents are saved in, and the room left there.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Room {
@@ -320,6 +336,69 @@ impl Transmission {
             .map(drop)
     }
 
+    /// What the client is doing with each of these torrents. One it doesn't have is
+    /// left out.
+    pub async fn doings(&self, hashes: &[String]) -> Result<Vec<Doing>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fields = [
+            "hashString",
+            "downloadDir",
+            "status",
+            "uploadedEver",
+            "wanted",
+        ];
+        let arguments = json!({ "ids": hashes, "fields": fields });
+        let answer = self.call("torrent-get", arguments).await?;
+        let one = |t: &Value| {
+            let status = t["status"].as_u64()?;
+            let wanted = t["wanted"].as_array()?;
+            Some(Doing {
+                hash: t["hashString"].as_str()?.to_string(),
+                folder: t["downloadDir"].as_str()?.to_string(),
+                doing: doing(status),
+                paused: status == 0,
+                uploaded: t["uploadedEver"].as_u64().unwrap_or(0),
+                // A number in old versions of the client, true or false in new ones.
+                wanted: (wanted.iter())
+                    .map(|w| w.as_bool().unwrap_or(w.as_u64() == Some(1)))
+                    .collect(),
+            })
+        };
+        let torrents = answer["torrents"].as_array().ok_or(Error::Unreadable)?;
+        (torrents.iter().map(one).collect::<Option<_>>()).ok_or(Error::Unreadable)
+    }
+
+    /// Ask for file `idx` of a torrent, or stop asking for it. What is on disk stays.
+    pub async fn set_wanted(&self, hash: &str, idx: u32, wanted: bool) -> Result<()> {
+        let key = if wanted {
+            "files-wanted"
+        } else {
+            "files-unwanted"
+        };
+        self.call("torrent-set", json!({ "ids": [hash], key: [idx] }))
+            .await
+            .map(drop)
+    }
+
+    /// Have the client forget a torrent. What is on disk stays.
+    pub async fn forget(&self, hash: &str) -> Result<()> {
+        let arguments = json!({ "ids": [hash], "delete-local-data": false });
+        self.call("torrent-remove", arguments).await.map(drop)
+    }
+
+    /// Give back a torrent the client was told to forget: held back, saved in
+    /// `folder`, with the files at `unwanted` left out.
+    pub async fn add_back(&self, torrent: &[u8], unwanted: &[u32], folder: &str) -> Result<()> {
+        let mut arguments =
+            json!({ "metainfo": base64(torrent), "paused": true, "download-dir": folder });
+        if !unwanted.is_empty() {
+            arguments["files-unwanted"] = json!(unwanted);
+        }
+        self.call("torrent-add", arguments).await.map(drop)
+    }
+
     /// Whether the client starts a torrent as soon as it is added: its own setting.
     pub async fn starts_added(&self) -> Result<bool> {
         let session = self
@@ -368,6 +447,10 @@ pub(crate) mod testing {
         pub files: Mutex<Vec<Value>>,
         /// Its own setting: start a torrent as soon as it is added.
         pub starts: std::sync::atomic::AtomicBool,
+        /// Whether each file of every torrent it has is asked for. Empty: one file, asked for.
+        pub wanted: Mutex<Vec<bool>>,
+        /// Turn away calls of this name.
+        pub refuses: Mutex<Option<String>>,
     }
 
     impl Fake {
@@ -389,6 +472,9 @@ pub(crate) mod testing {
         let call: Value = serde_json::from_str(&body).unwrap();
         fake.calls.lock().unwrap().push(call.clone());
         let has = fake.has.lock().unwrap().clone();
+        if fake.refuses.lock().unwrap().as_deref() == call["method"].as_str() {
+            return axum::Json(json!({ "result": "no" })).into_response();
+        }
         let arguments = match call["method"].as_str().unwrap() {
             "torrent-add" => {
                 // The stand-in reads no torrents: having any, it has this one too.
@@ -401,14 +487,31 @@ pub(crate) mod testing {
                 json!({ key: { "id": 1, "name": "Added" } })
             }
             "torrent-get" => {
-                let asked = call["arguments"]["ids"][0].as_str().unwrap_or_default();
-                let found = has.iter().any(|h| h == asked) || fake.added.load(Relaxed);
-                let torrent = json!({ "name": "Kept", "downloadDir": "/dl", "status": 6,
-                    "percentDone": 0.5, "addedDate": 77,
-                    "files": fake.files.lock().unwrap().clone() });
-                json!({ "torrents": if found { vec![torrent] } else { vec![] } })
+                let asked = call["arguments"]["ids"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let mut wanted = fake.wanted.lock().unwrap().clone();
+                if wanted.is_empty() {
+                    wanted.push(true);
+                }
+                let torrents: Vec<Value> = (asked.iter())
+                    .filter_map(Value::as_str)
+                    .filter(|id| has.iter().any(|h| h == id) || fake.added.load(Relaxed))
+                    .map(|id| {
+                        json!({ "hashString": id, "name": "Kept", "downloadDir": "/dl", "status": 6,
+                            "percentDone": 0.5, "addedDate": 77, "uploadedEver": 9000,
+                            "wanted": wanted, "files": fake.files.lock().unwrap().clone() })
+                    })
+                    .collect();
+                json!({ "torrents": torrents })
             }
-            "torrent-verify" | "torrent-start" => json!({}),
+            "torrent-remove" => {
+                let gone = call["arguments"]["ids"][0].as_str().unwrap_or_default();
+                fake.has.lock().unwrap().retain(|h| h != gone);
+                json!({})
+            }
+            "torrent-verify" | "torrent-start" | "torrent-set" => json!({}),
             "session-get" => json!({ "download-dir": "/dl",
                 "start-added-torrents": fake.starts.load(Relaxed) }),
             "free-space" => json!({ "path": "/dl", "size-bytes": 5000 }),
