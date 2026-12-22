@@ -60,9 +60,35 @@ What bbt keeps:
 - a copy of every `.torrent` file, in `torrents/` next to the database, including the ones you download through bbt. Transmission deletes its copy when you remove a torrent; bbt's stays, with the torrent's last known place.
 - each drive by where it is mounted (`/Volumes/Name`), with its format and free room. A drive that is unplugged during a scan keeps what bbt last knew about it.
 
-The **Disks** page (the drive button in the sidebar) lists the drives, lets you search every torrent for where it is, and shows big files held by more than one torrent. **Identical** means the torrents' own checksums agree; **Same size** means only the size matches. Files you deselected in Transmission are never counted, and neither are files Transmission has not finished: a file still downloading is not a copy you have.
+The **Disks** page (the drive button in the sidebar) lists the drives, lets you search every torrent for where it is, and shows big files held by more than one torrent. **Identical** means the torrents' own checksums agree; **Same size** means only the size matches. Two files of one size whose checksums disagree are two files, and are not listed. Files you deselected in Transmission are never counted, and neither are files Transmission has not finished: a file still downloading is not a copy you have.
 
 In the lists, a tag such as **On Archive** marks a torrent you have, and **Same release on Archive** one whose release you have from another upload; details give the folder. bbt ties a catalog entry to a torrent in its lists for sure when you downloaded it through bbt, and otherwise by its name, by when you marked it Downloaded, or by its release code, always with a matching size.
+
+### Held twice
+
+On the Disks page you can free the room a second copy takes. It needs the helper running (`agent`, see [Use my copy](#use-my-copy)) and Transmission answering; without them bbt shows the list and changes nothing. For each file you choose one of:
+
+- **Share the space**, when every copy is on one APFS drive. The copies become names for one file (an APFS clone). Nothing is removed and every torrent keeps seeding.
+- **Keep copy 1**, **Keep on Archive** and the like, everywhere else: exFAT can't share one file between two names, so one copy stays and the others go. On one drive bbt suggests keeping the copy you have had longest. Across two drives it suggests nothing: which drive keeps the file is yours to say.
+- **Leave both**.
+
+Nothing happens before **Review** and its confirmation, which lists every copy that goes. Copies go to the Trash of their own drive unless you tick **Delete for good** there. Then, one copy after another:
+
+1. The helper reads both files from start to end and compares every byte. If they differ, both are left alone, and bbt never lists the two as one file again.
+2. Before a copy is removed, Transmission is told. A torrent that holds other files stops asking for this one and keeps seeding the rest. A torrent that held nothing else leaves Transmission; bbt keeps its `.torrent` file.
+3. The helper moves the copy to the Trash, or deletes it, and removes folders that leaves empty. If that fails, Transmission is put back as it was; a torrent that had left comes back paused, for you to start.
+
+You can close the page meanwhile, and **Stop after this one** ends a run early.
+
+The helper's rule is short: it removes or replaces a file only when, in the same run, it read that file in full and found it identical to another file that is still there, unchanged. It finds both files through Transmission's own records, never from a path it is sent.
+
+Worth knowing:
+
+- Room in the Trash comes back when you empty the Trash with that drive connected.
+- A drive that is not connected, or that this Mac can only read (NTFS), can't have its copies compared or removed; bbt says so and offers nothing for those files.
+- Don't have Transmission verify a torrent that kept other files after one was removed. The files next to the removed one share a piece with it, so they would show as incomplete, and Transmission would fetch those pieces again; on exFAT that brings the removed file back at its full size, mostly empty.
+- Transmission writes "not wanted" to its own records only some minutes after it is told. Until it has, bbt asks it every minute and tells it again if it was restarted in between and forgot. For those minutes, selecting the removed file again in Transmission gets undone.
+- If Transmission has a file open when its space is shared, the old copy's room is given back when Transmission closes the file, at the latest when it quits.
 
 ## Download check
 
@@ -89,7 +115,7 @@ The server can't reach your disks, so this is done by a helper that runs beside 
 
     cargo run --release -p bbt-server -- agent
 
-It scans once, as `scan` does, then stays and waits for work from bbt (`--server` and `--client-dir` as for `scan`). It asks bbt; nothing new listens on your Mac. Before it touches anything it looks the file up in Transmission's own records, takes it only if Transmission has finished it, and never replaces a file that is already there.
+It scans once, as `scan` does, then stays and waits for work from bbt (`--server` and `--client-dir` as for `scan`). It asks bbt; nothing new listens on your Mac. Before it touches anything it looks the file up in Transmission's own records, takes it only if Transmission has finished it, and for Use my copy never replaces a file that is already there. The same helper frees the room of files [held twice](#held-twice).
 
 The option shows when the copy is in a torrent Transmission still has, the last scan found it, it sits on the drive Transmission downloads to, and that drive is APFS. A copy on an external exFAT or NTFS drive can only be skipped or downloaded again. bbt suggests Use my copy for an Identical file. For a Same size file you can choose it yourself: it is the way to find out.
 

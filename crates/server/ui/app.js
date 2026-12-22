@@ -2871,15 +2871,231 @@ function dkDrives(d) {
     </tbody></table></div>
     <p class="hint">${plural(d.held.length, "torrent")}, ${fmtBytes(sum)} chosen to download; ${tied} tied to a torrent in bbt's lists. Sizes leave out files you deselected. A drive that was not connected keeps what bbt last knew about it.</p></section>`;
 }
-function dkTwice(d) {
-  const t = d.duplicates;
-  if (!t.group_count) return `<section class="sp-card"><h4>Held twice</h4><p class="hint">No big file is held by more than one torrent.</p></section>`;
+/* ===== held twice: free the room of a second copy =====
+   /api/dedup lists the files more than one torrent holds, with what bbt may do about each as
+   things stand. Nothing happens before Review and its confirmation. Then bbt's helper reads both
+   copies in full and, only if every byte is the same, shares their space or removes one. */
+const TW = {data: null, error: null, choice: new Map(), trash: true, timer: 0, looking: false, sending: false, askError: null};
+const TW_OK = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.8 2.8L16 9.5"/></svg>`;
+const TW_GONE = "#F3A3B6";
+const twKey = g => g.files.map(f => `${f.hash}:${f.idx}`).join("|");
+// A copy that is a second name for another takes no room: there is nothing to do with it.
+const twOwn = g => g.files.map((f, i) => [f, i]).filter(([f]) => !f.shared);
+const twOneDrive = g => twOwn(g).every(([f]) => f.volume_id === twOwn(g)[0][0].volume_id);
+const twRunning = () => !!TW.data?.run?.running;
+const twCopies = n => n === 1 ? "1 copy" : `${n} copies`;
+const twPairs = n => n === 1 ? "1 file" : `${n} files`;
+const twDrive = f => f.drive ?? "a drive bbt has not seen";
+const twSum = (list, size = x => x.size_bytes) => list.reduce((n, x) => n + size(x), 0);
+// Why nothing at all can be changed now, or "".
+function twCant() {
+  const d = TW.data;
+  if (!d.transmission.on) return "bbt has no address for Transmission (TRANSMISSION_RPC_URL in .env), so it can't tell it which files go.";
+  if (d.transmission.error) return `${d.transmission.error} Nothing can be changed until it answers.`;
+  return "";
+}
+const twOptions = g => g.why ? [] : g.share ? ["share", "leave"] : [...g.keep.map(i => "keep:" + i), "leave"];
+// On one drive it matters little which copy stays: the one you have had longest is suggested.
+// Across two drives bbt doesn't guess: which drive should keep the file is yours to say.
+const twSuggest = g => g.why ? undefined : g.share ? "share" : twOneDrive(g) && g.keep.length ? "keep:" + g.keep[0] : undefined;
+function twChoice(g) {
+  const k = twKey(g);
+  if (!TW.choice.has(k)) TW.choice.set(k, twSuggest(g));
+  const c = TW.choice.get(k);
+  return twOptions(g).includes(c) ? c : undefined;
+}
+function twLabel(g, o) {
+  if (o === "share") return "Share the space";
+  if (o === "leave") return twOwn(g).length === 2 ? "Leave both" : "Leave them";
+  const i = +o.slice(5), f = g.files[i];
+  const alone = f.drive && twOwn(g).filter(([x]) => x.drive === f.drive).length === 1;
+  return !twOneDrive(g) && alone ? `Keep on ${f.drive}` : `Keep copy ${i + 1}`;
+}
+// What becomes of the torrent whose copy goes.
+const twAfter = f => f.others
+  ? `Its torrent keeps its other ${f.others === 1 ? "file" : `${f.others} files`} and stops asking for this one.`
+  : `Its torrent has nothing else, so it leaves Transmission${f.doing === "seeding" ? " and stops seeding" : ""}. bbt keeps the .torrent.`;
+function twThen(g, c) {
+  const own = twOwn(g);
+  if (!c) return `Choose which ${twOneDrive(g) ? "copy stays" : "drive keeps it"}, or leave ${own.length === 2 ? "both" : "them"}.`;
+  if (c === "leave") return "Nothing changes.";
+  if (c === "share") return `bbt compares ${own.length === 2 ? "the two" : "them"} byte for byte. If they match, the names share one file. Every torrent keeps seeding.`;
+  const gone = own.filter(([, i]) => i !== +c.slice(5)), which = listAnd(gone.map(([, i]) => i + 1));
+  const where = [...new Set(gone.map(([f]) => twDrive(f)))];
+  const how = TW.trash ? `moves ${gone.length === 1 ? "copy" : "copies"} ${which} to the Trash on ${listAnd(where)}` : `deletes ${gone.length === 1 ? "copy" : "copies"} ${which}`;
+  return `bbt compares ${own.length === 2 ? "the two" : "them"} byte for byte. If they match, it ${how}. ${gone.length === 1 ? twAfter(gone[0][0]) : ""}`;
+}
+// What the choices made so far add up to.
+function twTally() {
+  const t = {share: [], remove: [], freed: new Map(), open: 0, items: []};
+  const add = (drive, n) => t.freed.set(drive, (t.freed.get(drive) ?? 0) + n);
+  const key = f => ({hash: f.hash, idx: f.idx});
+  for (const g of TW.data.groups) {
+    if (g.why) continue;
+    const c = twChoice(g), own = twOwn(g);
+    if (!c) { t.open++; continue; }
+    if (c === "leave") continue;
+    if (c === "share") {
+      t.share.push(g); add(twDrive(own[0][0]), g.size_bytes * (own.length - 1));
+      t.items.push({keep: key(own[0][0]), action: "share"});
+    } else {
+      const stays = +c.slice(5);
+      for (const [f, i] of own) if (i !== stays) { t.remove.push({g, f}); add(twDrive(f), g.size_bytes); }
+      t.items.push({keep: key(g.files[stays]), action: "remove"});
+    }
+  }
+  t.bytes = [...t.freed.values()].reduce((a, b) => a + b, 0);
+  return t;
+}
+const twPerDrive = map => listAnd([...map].map(([drive, n]) => `${fmtBytes(n)} on ${esc(drive)}`));
+function twCopy(f, i, c) {
+  const stays = c?.startsWith("keep:") ? +c.slice(5) : null, goes = stays != null && !f.shared && i !== stays;
+  const fate = f.shared ? `<span class="tag" title="A second name for another of these files, taking no room of its own.">Shares its room</span>`
+    : c === "share" ? `<span class="tag state" style="--state:var(--got)">Shares one file</span>`
+    : goes ? `<span class="tag state" style="--state:${TW_GONE}">${TW.trash ? "To the Trash" : "Deleted"}</span>`
+    : stays != null ? `<span class="tag">Stays</span>` : "<span></span>";
+  const doing = f.doing ? ` · ${f.doing}${f.uploaded ? `, ${fmtBytes(f.uploaded)} uploaded` : ""}` : "";
+  return `<li class="tw-copy${goes ? " goes" : ""}"><span class="k" aria-hidden="true">${i + 1}</span><span class="p dk-name"><span class="sr">Copy ${i + 1}: </span>${esc(f.at ?? f.path)}</span>${fate}
+    <span class="t"><b>${esc(twDrive(f))}</b> · <span class="dk-name">${esc(f.torrent)}</span> · ${f.others ? `1 of ${f.others + 1} files` : "its only file"}${doing}</span></li>`;
+}
+function twGroup(g, gi, off) {
+  const c = off ? undefined : twChoice(g);
+  const top = `<div class="tw-top"><b>${fmtBytes(g.size_bytes)} × ${g.files.length}</b><span class="tag state" style="--state:var(${g.proved ? "--got" : "--watch"})">${g.proved ? "Identical" : "Same size"}</span><span class="dk-name">${esc(g.files[0].path.split("/").pop())}</span></div>`;
+  const copies = `<ul class="tw-copies">${g.files.map((f, i) => twCopy(f, i, g.why ? undefined : c)).join("")}</ul>`;
+  if (g.why) return `<div class="tw">${top}${copies}<p class="tw-then why">${esc(g.why)}</p></div>`;
+  const choice = `<div class="ck-choice" role="radiogroup" aria-label="${esc(g.files[0].path.split("/").pop())}">${twOptions(g).map(o => `<label><input type="radio" name="tw${gi}" value="${o}" data-g="${gi}" ${c === o ? "checked" : ""} ${off ? "disabled" : ""}><span>${esc(twLabel(g, o))}</span></label>`).join("")}</div>`;
+  // One of two copies is on a drive this Mac can't write to: only the other can go.
+  const fixed = !g.share && twOwn(g).length === 2 && g.keep.length === 1 ? ` ${esc(twDrive(g.files[g.keep[0]]))} can only be read from this Mac, so only the other copy can go.` : "";
+  return `<div class="tw${c || off ? "" : " open"}">${top}${choice}${copies}<p class="tw-then">${esc(twThen(g, twChoice(g)))}${fixed}</p></div>`;
+}
+// How a run went, in a few words.
+function twRunHead(run) {
+  const done = run.steps.filter(s => s.state === "done");
+  const freed = twSum(done.filter(s => s.action === "share" || !run.trash)), binned = twSum(done.filter(s => s.action === "remove" && run.trash));
+  return freed ? `Freed ${fmtBytes(freed)}` : binned ? `${fmtBytes(binned)} moved to the Trash` : "Nothing was changed";
+}
+function twStep(run, s, i) {
+  const title = `<b><span class="dk-name">${esc(s.at ?? s.name)}</span> <span>${fmtBytes(s.size_bytes)}${s.drive ? ` · ${esc(s.drive)}` : ""}</span></b>`;
+  const other = `the copy in <span class="dk-name">${esc(s.keep_torrent)}</span>`;
+  let text, no = false;
+  if (s.state === "waiting") text = "Waiting its turn.";
+  else if (s.state === "comparing") {
+    const read = i === run.at ? Math.min(run.read_bytes, s.size_bytes) : 0;
+    text = `<span class="tw-prog" role="status"><i style="--p:${(read / s.size_bytes * 100).toFixed(1)}%"></i><span>Comparing with ${other}… ${fmtBytes(read)} of ${fmtBytes(s.size_bytes)}</span></span>`;
+  } else if (s.state === "acting") text = `<strong>Every byte matched.</strong> ${s.action === "share" ? "Sharing the space…" : run.trash ? "Moving it to the Trash…" : "Deleting it…"}`;
+  else if (s.state === "done" && s.action === "share") text = `<strong>Every byte matched.</strong> It now shares one file with ${other}: ${fmtBytes(s.size_bytes)} freed. Both torrents keep seeding.`;
+  else if (s.state === "done") text = `<strong>Every byte matched.</strong> ${run.trash ? `It is in the Trash${s.drive ? ` on ${esc(s.drive)}` : ""}: ${fmtBytes(s.size_bytes)} comes back when you empty it.` : `It is deleted: ${fmtBytes(s.size_bytes)} freed.`} ${s.gone ? "Its torrent had nothing else, so it left Transmission. bbt keeps the .torrent." : "Its torrent keeps the rest and no longer asks for this one."}`;
+  else if (s.state === "differ") { no = true; text = `<strong>Left alone.</strong> It differs from ${other}, first at ${fmtBytes(s.differ_at)} in. bbt no longer lists the two as one file.`; }
+  else if (s.state === "skipped") { no = true; text = `<strong>Not started.</strong> ${esc(s.note ?? "")}`; }
+  else { no = true; text = `<strong>Left alone.</strong> ${esc(s.note ?? "")}`; }
+  return `<li class="${no ? "no" : ""}">${title}<span>${text}</span></li>`;
+}
+function twRun(run) {
+  if (!run) return "";
+  const n = run.steps.length, binned = new Map();
+  for (const s of run.steps) if (s.state === "done" && s.action === "remove" && run.trash) binned.set(s.drive ?? "its drive", (binned.get(s.drive ?? "its drive") ?? 0) + s.size_bytes);
+  const head = run.running ? (run.at >= n ? "Looking at the disks again…" : `Working: ${run.at + 1} of ${n}`) : twRunHead(run);
+  const stop = run.running && run.at < n ? `<button type="button" data-tw="stop" ${run.stopping ? "disabled" : ""}>${run.stopping ? "Stopping after this one…" : "Stop after this one"}</button>` : "";
+  return `<div class="tw-note${run.running ? " busy" : ""}">${run.running ? CK_ICON : TW_OK}<h5 tabindex="-1" id="twRunHead"><span>${head}${run.running || !run.finished_at ? "" : `<small>${fmtAgo(run.finished_at)}</small>`}</span>${stop}</h5>
+    ${run.running ? `<p class="hint">You can close this page and keep using bbt. Transmission keeps running.</p>` : ""}
+    ${!run.running && binned.size ? `<p>In the Trash: ${twPerDrive(binned)}. The space comes back when you empty the Trash with the drive connected.</p>` : ""}
+    <ul class="tw-steps">${run.steps.map((s, i) => twStep(run, s, i)).join("")}</ul></div>`;
+}
+function twPlan() {
+  const d = TW.data;
+  if (twRunning() || !d.groups.some(g => !g.why)) return "";
+  const cant = !d.agent.on ? "Nothing can be changed while bbt's helper is away." : twCant() ? "Nothing can be changed while Transmission isn't answering." : "";
+  if (cant) return `<div class="tw-plan"><div><p>${cant}</p></div><button type="button" class="primary" disabled>Review</button></div>`;
+  const t = twTally(), open = t.open ? `${twPairs(t.open)} on two drives ${t.open === 1 ? "waits" : "wait"} for your choice` : "";
+  if (!t.items.length) return `<div class="tw-plan"><div><p>Nothing chosen.</p>${open ? `<p class="hint">${open}</p>` : ""}</div><button type="button" class="primary" disabled>Review</button></div>`;
+  const what = [t.share.length && `${twPairs(t.share.length)} will share ${t.share.length === 1 ? "its" : "their"} space`, t.remove.length && `${twCopies(t.remove.length)} ${t.remove.length === 1 ? "goes" : "go"} ${TW.trash ? "to the Trash" : "for good"}`, open].filter(Boolean);
+  return `<div class="tw-plan"><div><p>Frees <b>${fmtBytes(t.bytes)}</b>: ${twPerDrive(t.freed)}.</p><p class="hint">${what.join(" · ")}</p></div>
+    <button type="button" class="primary" data-tw="review">Review</button></div>`;
+}
+const TW_SECTIONS = [
+  ["share", "Where two names can share one file", "Nothing is removed, and every torrent keeps seeding."],
+  ["same", "Both on one drive", "This drive can't share one file between two names, so one copy has to go."],
+  ["cross", "On two drives", "bbt doesn't guess which drive should keep it. Removing a copy that is seeding ends its seeding."],
+  ["blocked", "Can't be done right now", ""],
+];
+const twSection = g => g.why ? "blocked" : g.share ? "share" : twOneDrive(g) ? "same" : "cross";
+function twHTML() {
+  const d = TW.data;
+  if (!d) return `<section class="sp-card"><h4>Held twice</h4><p class="hint">${TW.error ? `Couldn't load this list. ${esc(TW.error)}` : "Loading…"}</p></section>`;
+  const run = twRun(d.run);
+  if (!d.group_count) return `<section class="sp-card"><h4>Held twice</h4><p class="hint">No big file is held by more than one torrent.</p>${run}</section>`;
+  const off = twRunning() || !d.agent.on || !!twCant();
+  // While a run is going its own files are listed above, as they are worked through.
+  const busy = new Set(twRunning() ? d.run.steps.flatMap(s => [`${s.keep.hash}:${s.keep.idx}`, `${s.other.hash}:${s.other.idx}`]) : []);
+  const shown = d.groups.map((g, gi) => [g, gi]).filter(([g]) => !g.files.some(f => busy.has(`${f.hash}:${f.idx}`)));
+  const helper = d.agent.on ? "" : `<div class="tw-note off">${CK_ICON}<h5>bbt's helper isn't running, so bbt can look but not touch</h5><p>Start it on the Mac that has Transmission, in bbt's folder:</p><pre>cargo run --release -p bbt-server -- agent</pre></div>`;
+  const client = d.agent.on && twCant() ? `<div class="tw-note off">${CK_ICON}<h5>Transmission isn't answering</h5><p>${esc(twCant())}</p></div>` : "";
+  const secs = TW_SECTIONS.map(([key, title, sub]) => {
+    const list = shown.filter(([g]) => twSection(g) === key);
+    if (!list.length) return "";
+    return `<div class="tw-sec"><div class="tw-gh"><h5>${title}<span>${twPairs(list.length)} · ${fmtBytes(twSum(list, ([g]) => g.size_bytes * (twOwn(g).length - 1)))} to free</span></h5>${sub ? `<p>${sub}</p>` : ""}</div>${list.map(([g, gi]) => twGroup(g, gi, off)).join("")}</div>`;
+  }).join("");
   return `<section class="sp-card"><h4>Held twice</h4>
-    <p><b>${plural(t.group_count, "big file")}</b> ${t.group_count === 1 ? "is" : "are"} held by more than one torrent. Keeping one copy of each would free <b>${fmtBytes(t.extra_bytes)}</b>.</p>
-    <p class="hint">${t.proved_bytes ? `${fmtBytes(t.proved_bytes)} of that is certain: the torrents' own checksums agree. For the rest only` : "Only"} the size matches, which is rarely chance for a file this big. Files you deselected are not counted, nor is a file that "Use my copy" put in place, which shares its room with your copy. bbt only shows these for now; it removes nothing.</p>
-    ${t.groups.map(g => `<details class="dk-dup"><summary><b>${fmtBytes(g.size_bytes)} × ${g.files.length}</b><span class="tag${g.proved ? " state" : ""}"${g.proved ? ' style="--state:var(--got)"' : ""}>${g.proved ? "Identical" : "Same size"}</span><span class="dk-name">${esc(g.files[0].path.split("/").pop())}</span></summary>
-      <ul>${g.files.map(f => `<li><span class="dk-name">${esc(f.path)}</span><span>${esc(dkVol(f.volume_id)?.name ?? "")}${f.shared ? `<i title="Put in place by Use my copy: a second name for another of these files, taking no room of its own."> · shares its room</i>` : ""}</span></li>`).join("")}</ul></details>`).join("")}
-    ${t.group_count > t.groups.length ? `<p class="hint">and ${t.group_count - t.groups.length} smaller ones</p>` : ""}</section>`;
+    <p><b>${plural(d.group_count, "big file")}</b> ${d.group_count === 1 ? "is" : "are"} held by more than one torrent. Keeping one copy of each would free <b>${fmtBytes(d.extra_bytes)}</b>.</p>
+    <p class="hint">${d.proved_bytes ? `${fmtBytes(d.proved_bytes)} of that is certain: the torrents' own checksums agree. For the rest only` : "Only"} the size matches. Either way bbt reads every copy start to end before it touches one, and leaves them alone if a single byte differs. Files you deselected are not counted, nor is a file that shares its room with another.</p>
+    ${run}${helper}${client}${secs}
+    ${d.group_count > d.groups.length ? `<p class="hint">and ${d.group_count - d.groups.length} smaller ones</p>` : ""}
+    ${twPlan()}</section>`;
+}
+// Redraw the list alone, keeping the choice that had the keyboard.
+function renderTwice() {
+  const box = $("#twBox"); if (!box) return;
+  const a = document.activeElement, key = a?.dataset?.g ? `[name="${a.name}"][value="${a.value}"]` : a?.dataset?.tw ? `[data-tw="${a.dataset.tw}"]` : null;
+  box.innerHTML = twHTML();
+  if (key && box.contains(a) === false) box.querySelector(key)?.focus({preventScroll: true});
+  const on = TW.data?.agent.on;
+  $("#dkActs").innerHTML = on ? `<button type="button" data-tw="look" ${TW.looking || twRunning() ? "disabled" : ""}>${TW.looking ? "Looking…" : "Look again"}</button>` : "";
+}
+function twAskHTML() {
+  const t = twTally(), rm = t.remove.length, sh = t.share.length;
+  const verb = rm ? `${TW.trash ? "Move" : "Delete"} ${twCopies(rm)}${sh ? `, share ${sh}` : TW.trash ? " to the Trash" : ""}` : "Share the space";
+  return `<h3 id="twAskTitle">Free ${fmtBytes(t.bytes)}?</h3>
+    <p>bbt reads every copy first, start to end. Copies that differ by a single byte are left alone, and no longer listed as one file.</p>
+    ${rm ? `<h6>${TW.trash ? "Moved to the Trash" : "Deleted for good"}<span>${twCopies(rm)} · ${fmtBytes(twSum(t.remove, r => r.g.size_bytes))}</span></h6><ul>${t.remove.map(({g, f}) => `<li><span class="dk-name">${esc(f.at ?? f.path)}</span><small>${esc(twDrive(f))} · ${fmtBytes(g.size_bytes)} · ${twAfter(f)}</small></li>`).join("")}</ul>` : ""}
+    ${sh ? `<h6>Sharing one file<span>${twPairs(sh)} · ${fmtBytes(twSum(t.share, g => g.size_bytes * (twOwn(g).length - 1)))} · nothing is removed</span></h6><ul>${t.share.map(g => `<li><span class="dk-name">${esc(g.files[0].path.split("/").pop())}</span><small>Every torrent keeps seeding.</small></li>`).join("")}</ul>` : ""}
+    ${rm ? `<label class="good"><input type="checkbox" id="twForGood" ${TW.trash ? "" : "checked"}> Delete for good instead of moving to the Trash</label>
+    <p class="last">${TW.trash ? "Each copy goes to the Trash of its own drive, where you can still put it back. The space comes back when you empty the Trash with that drive connected." : "A deleted copy can't be brought back. The copy that stays will have just been read in full."}${t.remove.some(r => r.f.others) ? " A file next to a removed one in the same torrent can show as a few MB short if Transmission ever checks it again." : ""}</p>` : ""}
+    ${TW.askError ? `<p class="ck-err" role="alert">${CK_ICON}<span>${esc(TW.askError)}</span></p>` : ""}
+    <div class="foot"><button type="button" data-tw="close">Not yet</button><button type="button" class="${rm ? "danger" : "primary"}" data-tw="go" ${TW.sending ? "disabled" : ""}>${TW.sending ? "Starting…" : verb}</button></div>`;
+}
+async function twLoad() {
+  try { TW.data = await api("GET", "/api/dedup"); TW.error = null; }
+  catch (e) { TW.error = e.message; }
+}
+// While a run is going, ask how far it is once a second; when it ends, look at everything anew.
+function twWatch() {
+  clearTimeout(TW.timer);
+  if (!twRunning() || !$("#diskPage").open) return;
+  TW.timer = setTimeout(async () => {
+    await twLoad();
+    if (twRunning()) renderTwice();
+    else { await dkReload(); toast(`${twRunHead(TW.data.run)}.`, false); $("#twRunHead")?.focus({preventScroll: true}); }
+    twWatch();
+  }, 1000);
+}
+async function twAct(act) {
+  if (act === "review") { TW.askError = null; $("#twAsk").innerHTML = twAskHTML(); $("#twAsk").showModal(); }
+  else if (act === "close") $("#twAsk").close();
+  else if (act === "stop") { try { await api("POST", "/api/dedup/stop", {}); await twLoad(); renderTwice(); } catch (e) { toast(e.message, false); } }
+  else if (act === "look") {
+    TW.looking = true; renderTwice();
+    try { await api("POST", "/api/agent/scan", {}); } catch (e) { toast(e.message, false); }
+    TW.looking = false; await dkReload();
+  } else if (act === "go") {
+    TW.sending = true; TW.askError = null; $("#twAsk").innerHTML = twAskHTML();
+    try {
+      const {run} = await api("POST", "/api/dedup", {trash: TW.trash, items: twTally().items});
+      TW.data.run = run; $("#twAsk").close(); renderTwice(); twWatch();
+      $("#twRunHead")?.scrollIntoView({block: "nearest"});
+    } catch (e) { TW.askError = e.message; await twLoad(); renderTwice(); }
+    TW.sending = false;
+    if ($("#twAsk").open) $("#twAsk").innerHTML = twAskHTML();
+  }
 }
 function dkRows() {
   const q = DK.q.trim().toLowerCase();
@@ -2898,22 +3114,38 @@ function dkFind(d) {
 }
 const DK_HOWTO = `<p>bbt can't see your disks from where it runs. On the Mac that has Transmission, in bbt's folder, run:</p><pre>cargo run --release -p bbt-server -- scan</pre>
   <p class="hint">It reads Transmission's own records and looks for each torrent's files. It changes nothing on any disk, and asks the tracker nothing. Run it again when drives or torrents change; add <code>--dry-run</code> to see what it would send.</p>
-  <p class="hint">With <code>agent</code> in place of <code>scan</code> it scans and then stays, so that a download can use a file you already have: see "Use my copy" in the download check.</p>`;
+  <p class="hint">With <code>agent</code> in place of <code>scan</code> it scans and then stays. That is what lets a download use a file you already have ("Use my copy" in the download check), and lets bbt free the room of files held twice, above.</p>`;
 function renderDiskPage() {
   const d = DK.data; if (!d) return;
   $("#dkWhen").textContent = d.scanned_at ? `Disks looked at ${fmtAgo(d.scanned_at)}` : "";
   if (!d.held.length) { $("#dkBody").innerHTML = `<section class="sp-card"><h4>Nothing here yet</h4>${DK_HOWTO}</section>`; return; }
-  $("#dkBody").innerHTML = (d.scanned_at ? dkDrives(d) : `<section class="sp-card"><h4>Disks not looked at yet</h4>${DK_HOWTO}</section>`) + dkTwice(d) + dkFind(d)
+  $("#dkBody").innerHTML = (d.scanned_at ? dkDrives(d) : `<section class="sp-card"><h4>Disks not looked at yet</h4>${DK_HOWTO}</section>`) + `<div id="twBox"></div>` + dkFind(d)
     + (d.scanned_at ? `<section class="sp-card"><h4>Look again</h4>${DK_HOWTO}</section>` : "");
+  renderTwice();
+}
+// The drives and torrents, and the files held twice, as they are now.
+async function dkReload() {
+  try { [DK.data] = await Promise.all([api("GET", "/api/catalog"), twLoad()]); renderDiskPage(); }
+  catch (e) { $("#dkBody").innerHTML = `<p class="err">Couldn't load the disks page. ${esc(e.message)}</p>`; }
 }
 async function openDiskPage() {
   const dlg = $("#diskPage");
   if (!dlg.open) dlg.showModal();
-  try { DK.data = await api("GET", "/api/catalog"); renderDiskPage(); }
-  catch (e) { $("#dkBody").innerHTML = `<p class="err">Couldn't load the disks page. ${esc(e.message)}</p>`; }
+  await dkReload();
+  twWatch();
 }
 $("#dkBtn").onclick = openDiskPage;
-$("#diskPage").addEventListener("close", () => { if (location.hash === "#disks") history.replaceState(null, "", location.pathname); });
+$("#diskPage").addEventListener("close", () => { clearTimeout(TW.timer); if (location.hash === "#disks") history.replaceState(null, "", location.pathname); });
+$("#diskPage").addEventListener("change", e => {
+  const gi = e.target.dataset.g; if (gi == null) return;
+  TW.choice.set(twKey(TW.data.groups[+gi]), e.target.value); renderTwice();
+});
+$("#diskPage").addEventListener("click", e => { const act = e.target.closest("[data-tw]")?.dataset.tw; if (act) twAct(act); });
+$("#twAsk").addEventListener("click", e => { const act = e.target.closest("[data-tw]")?.dataset.tw; if (act) twAct(act); });
+$("#twAsk").addEventListener("change", e => {
+  if (e.target.id !== "twForGood") return;
+  TW.trash = !e.target.checked; $("#twAsk").innerHTML = twAskHTML(); $("#twForGood")?.focus(); renderTwice();
+});
 // Only the table is redrawn, so the search box keeps its place.
 $("#diskPage").addEventListener("input", e => {
   if (e.target.id === "dkQ") DK.q = e.target.value;
