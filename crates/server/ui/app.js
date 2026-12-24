@@ -2047,7 +2047,7 @@ function irRenderStage() {
     const i = IR.ii, url = s[i], d = irState(ti, i), poster = i === 0 && !!posterUrl(it);
     // Decided as far as we know, with screenshots still to come: say so, and stay until they have.
     const waiting = !detailsCache.has(id) && !IR.D.get(irAuto(ti)) && !irHasOpen(ti);
-    html = `<div class="ir-card${IR.revealed ? " revealed" : ""}${IR.held ? " held" : ""}" id="irCard">${url ? `<img src="${esc(pic(url))}" alt="" draggable="false" referrerpolicy="no-referrer" onerror="this.closest('.ir-card').classList.add('noimg')">` : ""}
+    html = `<div class="ir-card${IR.revealed ? " revealed" : ""}${IR.held ? " held" : ""}" id="irCard">${url ? `<img src="${esc(pic(url))}" alt="" draggable="false" referrerpolicy="no-referrer" onerror="this.closest('.ir-card')?.classList.add('noimg')">` : ""}
       <span class="ir-tag">${poster ? "Poster" : `Screenshot ${i + (posterUrl(it) ? 0 : 1)}`} · ${i + 1}/${s.length}${d === "keep" ? " · kept" : d ? " · skipped" : ""}${err ? " · couldn't get its screenshots" : ""}</span>
       ${err ? '<button type="button" class="ir-retry" data-ir="retry">Try again</button>' : ""}
       <span class="ir-stamp k" aria-hidden="true">KEEP</span><span class="ir-stamp s" aria-hidden="true">SKIP</span></div>
@@ -2368,7 +2368,7 @@ const O = {busy:false, msg:"", budgetLeft:null, error:false};
 function olderBlocked() {
   const oldest = S.summary?.coverage_from;
   if (oldest && oldest <= cutoff()) return `Reached the start of your From date (${fmtWhen(cutoff())}). Pick an earlier date to load more.`;
-  if (O.budgetLeft === 0) return "Daily limit reached: 40 tracker pages. More tomorrow.";
+  if (O.budgetLeft === 0) return "Daily limit reached: 120 older pages. More tomorrow.";
   return null;
 }
 function olderHTML() {
