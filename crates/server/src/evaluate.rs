@@ -27,10 +27,10 @@ pub const TOP_SHARE: f64 = 0.10;
 /// Upload days are counted in local time (UTC+7), like the rest of bbt.
 const LOCAL_OFFSET_SECS: i64 = 7 * 3600;
 
-const ITEM_COLUMNS: &str = "t.id, t.uploaded_at, t.seeders, t.leechers, t.snatched,
+pub(crate) const ITEM_COLUMNS: &str = "t.id, t.uploaded_at, t.seeders, t.leechers, t.snatched,
     t.size_bytes, t.free, t.category, t.uploader";
 
-fn item(r: &rusqlite::Row) -> rusqlite::Result<Item> {
+pub(crate) fn item(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
         id: r.get(0)?,
         uploaded_at: r.get(1)?,
@@ -58,11 +58,11 @@ pub fn marked(store: &Store, since: Option<i64>) -> Result<Vec<Marked>> {
     let sql = format!(
         "WITH batch AS (SELECT at, COUNT(*) AS n FROM mark_log GROUP BY at)
          SELECT {ITEM_COLUMNS}, m.state, m.updated_at
-         FROM torrents t JOIN marks m ON m.torrent_id = t.id
+         FROM marks m CROSS JOIN torrents t ON t.id = m.torrent_id
          LEFT JOIN batch b ON b.at = m.updated_at
          WHERE t.sticky = 0 AND m.updated_at >= ?1
            AND NOT (m.state = 'viewed' AND COALESCE(b.n, 1) > ?2)
-         ORDER BY m.updated_at"
+         ORDER BY m.updated_at, t.id"
     );
     let mut stmt = store.conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![since.unwrap_or(i64::MIN), BULK as i64], |r| {
@@ -153,14 +153,13 @@ pub fn log_marks(store: &Store, ids: &[u64], mark: Option<Mark>, now: i64) -> Re
         for m in MODELS {
             let scores: Vec<Option<f64>> = pool.iter().map(|it| (m.score)(it, &ctx)).collect();
             let keys: Vec<f64> = scores.iter().map(|&s| rank::key(s)).collect();
-            let pos = rank::positions(&keys);
             for &i in &targets {
                 put.execute(params![
                     now,
                     pool[i].id,
                     grade,
                     m.name,
-                    pos[i],
+                    rank::position(&keys, i),
                     pool.len() as i64,
                     scores[i].is_some()
                 ])?;

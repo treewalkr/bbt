@@ -112,17 +112,22 @@ impl ImageCache {
 
     async fn read(&self, key: &str) -> Option<Image> {
         let path = self.path(key);
-        let bytes = tokio::fs::read(&path).await.ok()?;
-        let kind = sniff(&bytes)?;
-        // Mark it recently shown, so pruning keeps it.
-        let _ = tokio::task::spawn_blocking(move || {
+        let from = path.clone();
+        let img = tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(from).ok()?;
+            let kind = sniff(&bytes)?;
+            Some(Image { bytes, kind })
+        })
+        .await
+        .ok()??;
+        // Mark it recently shown, so pruning keeps it. The browser doesn't wait for that.
+        drop(tokio::task::spawn_blocking(move || {
             std::fs::File::options()
                 .write(true)
                 .open(path)
                 .and_then(|f| f.set_modified(SystemTime::now()))
-        })
-        .await;
-        Some(Image { bytes, kind })
+        }));
+        Some(img)
     }
 
     async fn fetch_and_save(self: &Arc<Self>, url: &str, key: &str) -> Option<Image> {

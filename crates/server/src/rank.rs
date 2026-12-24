@@ -39,6 +39,10 @@ pub struct Model {
     pub score: fn(&Item, &Ctx) -> Option<f64>,
     /// Baselines are what bbt already offered; models are judged against them.
     pub baseline: bool,
+    /// Whether `score` looks at `Ctx::history` or `Ctx::taste`. Both take a while to
+    /// read, so sorting by a model that doesn't leaves them empty.
+    pub reads_history: bool,
+    pub reads_taste: bool,
 }
 
 pub const MODELS: &[Model] = &[
@@ -48,6 +52,8 @@ pub const MODELS: &[Model] = &[
         about: "Upload time",
         score: newest,
         baseline: true,
+        reads_history: false,
+        reads_taste: false,
     },
     Model {
         name: "seeders",
@@ -55,6 +61,8 @@ pub const MODELS: &[Model] = &[
         about: "Seeders now",
         score: seeders,
         baseline: true,
+        reads_history: false,
+        reads_taste: false,
     },
     Model {
         name: "hot",
@@ -62,6 +70,8 @@ pub const MODELS: &[Model] = &[
         about: "Seeders plus twice the leechers, sinking with age",
         score: hot,
         baseline: false,
+        reads_history: false,
+        reads_taste: false,
     },
     Model {
         name: "demand",
@@ -69,6 +79,8 @@ pub const MODELS: &[Model] = &[
         about: "Snatches per day since upload",
         score: demand,
         baseline: false,
+        reads_history: false,
+        reads_taste: false,
     },
     Model {
         name: "trending",
@@ -76,6 +88,8 @@ pub const MODELS: &[Model] = &[
         about: "New snatches and leechers per hour over the last day",
         score: trending,
         baseline: false,
+        reads_history: true,
+        reads_taste: false,
     },
     Model {
         name: "value",
@@ -83,6 +97,8 @@ pub const MODELS: &[Model] = &[
         about: "Hot, raised when free or in demand, lowered by size",
         score: value,
         baseline: false,
+        reads_history: false,
+        reads_taste: false,
     },
     Model {
         name: "ratio",
@@ -90,6 +106,8 @@ pub const MODELS: &[Model] = &[
         about: "Leechers per seeder and leechers joining, in the first hours, raised when free",
         score: ratio,
         baseline: false,
+        reads_history: true,
+        reads_taste: false,
     },
     Model {
         name: "taste",
@@ -97,6 +115,8 @@ pub const MODELS: &[Model] = &[
         about: "How you marked torrents from the same uploader, category and size",
         score: taste,
         baseline: false,
+        reads_history: false,
+        reads_taste: true,
     },
     Model {
         name: "taste_hot",
@@ -104,6 +124,8 @@ pub const MODELS: &[Model] = &[
         about: "Your taste, weighted by Hot",
         score: taste_hot,
         baseline: false,
+        reads_history: false,
+        reads_taste: true,
     },
 ];
 
@@ -184,6 +206,11 @@ pub const RATIO_MIN_PER_SEEDER: f64 = 0.5;
 /// Leechers per seeder, with no seeders counted as one.
 pub fn leech_per_seed(seeders: u32, leechers: u32) -> f64 {
     leechers as f64 / seeders.max(1) as f64
+}
+
+/// Whether the Ratio list holds a torrent with these counts.
+pub fn worth_seeding(seeders: u32, leechers: u32) -> bool {
+    leechers > 0 && leech_per_seed(seeders, leechers) >= RATIO_MIN_PER_SEEDER
 }
 
 /// Change in leechers over the last hour or so: from the last reading at least
@@ -357,6 +384,17 @@ pub fn top_share(items: &[(f64, u8)], share: f64) -> (f64, f64) {
     (got, total)
 }
 
+/// The place of item `i` when ranked by score: 1-based, ties share the average place.
+/// The same as `positions(scores)[i]`, without ranking the rest.
+pub fn position(scores: &[f64], i: usize) -> f64 {
+    let (mut above, mut same) = (0usize, 0usize);
+    for s in scores {
+        above += usize::from(*s > scores[i]);
+        same += usize::from(*s == scores[i]);
+    }
+    (2 * above + 1 + same) as f64 / 2.0
+}
+
 /// 1-based position of each item when ranked by score (ties share the average place).
 pub fn positions(scores: &[f64]) -> Vec<f64> {
     let mut order: Vec<usize> = (0..scores.len()).collect();
@@ -413,6 +451,35 @@ mod tests {
             history: &history,
             taste: &taste,
         })
+    }
+
+    /// Sorting leaves out what a model says it doesn't read, so what it says must be so.
+    #[test]
+    fn models_name_everything_they_read() {
+        let liked: Vec<Item> = (0..30).map(|i| item(i, 5, 1, 1, 1)).collect();
+        let taste = Taste::train(liked.iter().map(|it| (it, 3)));
+        let history = HashMap::from([(1, vec![snap(70 * H, 1, 1), snap(100 * H - 60, 50, 9)])]);
+        let (no_taste, no_history) = (Taste::default(), HashMap::new());
+        let it = item(1, 3, 4, 40, 50);
+        let score = |m: &Model, history, taste| {
+            let now = 100 * H;
+            (m.score)(
+                &it,
+                &Ctx {
+                    now,
+                    history,
+                    taste,
+                },
+            )
+        };
+        for m in MODELS {
+            let full = score(m, &history, &taste);
+            assert!(full.is_some(), "{}", m.name);
+            let bare = score(m, &no_history, &taste);
+            assert_eq!(bare != full, m.reads_history, "{} and history", m.name);
+            let bare = score(m, &history, &no_taste);
+            assert_eq!(bare != full, m.reads_taste, "{} and taste", m.name);
+        }
     }
 
     #[test]
@@ -542,7 +609,10 @@ mod tests {
         let flat: Vec<(f64, u8)> = (0..10).map(|i| (0.0, (i == 0) as u8)).collect();
         assert_eq!(top_share(&flat, 0.1), (0.1, 1.0), "ties share the place");
 
-        assert_eq!(positions(&[5.0, 9.0, 5.0, 1.0]), [2.5, 1.0, 2.5, 4.0]);
+        let scores = [5.0, 9.0, 5.0, 1.0, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        assert_eq!(positions(&scores), [2.5, 1.0, 2.5, 4.0, 5.5, 5.5]);
+        let one_by_one: Vec<f64> = (0..scores.len()).map(|i| position(&scores, i)).collect();
+        assert_eq!(one_by_one, positions(&scores));
     }
 
     #[test]

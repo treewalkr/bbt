@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::types::ToSql;
 use rusqlite::{OptionalExtension, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The user's decision about a torrent. No mark means it is new.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,14 +90,14 @@ impl Sort {
 
     fn order_by(self) -> &'static str {
         match self {
-            Sort::Newest => "t.uploaded_at DESC",
-            Sort::Seeders => "t.seeders DESC, t.uploaded_at DESC",
-            Sort::Snatched => "t.snatched DESC, t.uploaded_at DESC",
-            Sort::Leechers => "t.leechers DESC, t.uploaded_at DESC",
-            Sort::Size => "t.size_bytes DESC, t.uploaded_at DESC",
-            Sort::Rating => "r.stars IS NULL, r.stars DESC, t.uploaded_at DESC",
-            // Scored in Rust after the query; see `rank_rows`.
-            Sort::Model(_) => "t.uploaded_at DESC",
+            Sort::Newest => "t.uploaded_at DESC, t.id DESC",
+            Sort::Seeders => "t.seeders DESC, t.uploaded_at DESC, t.id DESC",
+            Sort::Snatched => "t.snatched DESC, t.uploaded_at DESC, t.id DESC",
+            Sort::Leechers => "t.leechers DESC, t.uploaded_at DESC, t.id DESC",
+            Sort::Size => "t.size_bytes DESC, t.uploaded_at DESC, t.id DESC",
+            Sort::Rating => "r.stars IS NULL, r.stars DESC, t.uploaded_at DESC, t.id DESC",
+            // Scored in Rust after the query; see `ranked_rows`.
+            Sort::Model(_) => "t.uploaded_at DESC, t.id DESC",
         }
     }
 }
@@ -186,168 +186,271 @@ pub struct Summary {
 }
 
 pub const MAX_LIMIT: u32 = 5000;
+/// Lists up to this long look up each release code's other uploads one by one.
+const LOOK_UP_EACH: usize = 500;
 
-impl Store {
-    pub fn list_torrents(&self, f: &Filter) -> Result<Vec<TorrentRow>> {
-        let mut sql = String::from(
-            "SELECT t.id, t.category, t.title,
-                    COALESCE(t.poster_url, json_extract(d.images, '$[0]')), t.preview_url, t.uploaded_at,
-                    t.size_bytes, t.files, t.snatched, t.seeders, t.leechers, t.free,
-                    t.multiplier, t.uploader, t.sticky, t.stats_at, m.state, t.hash_id, r.stars,
-                    t.release
-             FROM torrents t LEFT JOIN marks m ON m.torrent_id = t.id
-                             LEFT JOIN ratings r ON r.torrent_id = t.id
-                             LEFT JOIN top_seeded p ON p.torrent_id = t.id
-                             LEFT JOIN details d ON d.torrent_id = t.id WHERE 1=1",
-        );
+/// What `row_to_torrent` reads, and the tables it needs besides `torrents t` and
+/// `marks m`.
+const ROW_COLUMNS: &str = "t.id, t.category, t.title,
+    COALESCE(t.poster_url, json_extract(d.images, '$[0]')), t.preview_url, t.uploaded_at,
+    t.size_bytes, t.files, t.snatched, t.seeders, t.leechers, t.free,
+    t.multiplier, t.uploader, t.sticky, t.stats_at, m.state, t.hash_id, r.stars, t.release";
+const ROW_JOINS: &str = "LEFT JOIN ratings r ON r.torrent_id = t.id
+    LEFT JOIN details d ON d.torrent_id = t.id";
+
+/// Which torrents a filter lets through: the tables, a `WHERE` and its arguments.
+struct Matching {
+    from: &'static str,
+    cond: String,
+    args: Vec<Box<dyn ToSql>>,
+}
+
+impl Matching {
+    fn new(f: &Filter, now: i64) -> Self {
+        // CROSS JOIN reads the short table first: SQLite would rather walk every torrent.
+        let from = match f.view {
+            View::Marked(_) => "marks m CROSS JOIN torrents t ON t.id = m.torrent_id",
+            View::Top => {
+                "top_seeded p CROSS JOIN torrents t ON t.id = p.torrent_id
+                 LEFT JOIN marks m ON m.torrent_id = t.id"
+            }
+            _ => "torrents t LEFT JOIN marks m ON m.torrent_id = t.id",
+        };
+        let mut cond = String::from("1=1");
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
-        let now = chrono::Utc::now().timestamp();
         match f.view {
-            View::New => sql.push_str(" AND m.state IS NULL"),
+            View::New | View::Top => cond.push_str(" AND m.state IS NULL"),
             View::Marked(mark) => {
-                sql.push_str(" AND m.state = ?");
+                cond.push_str(" AND m.state = ?");
                 args.push(Box::new(mark.as_str()));
             }
             View::All => {}
-            View::Top => sql.push_str(" AND p.rank IS NOT NULL AND m.state IS NULL"),
             View::Ratio => {
-                sql.push_str(" AND m.state IS NULL AND t.uploaded_at >= ?");
+                cond.push_str(" AND m.state IS NULL AND t.uploaded_at >= ?");
                 args.push(Box::new(now - RATIO_HOURS * 3600));
             }
         }
         if let (Some(from), View::New | View::All) = (f.from, f.view) {
-            sql.push_str(" AND t.uploaded_at >= ?");
+            cond.push_str(" AND t.uploaded_at >= ?");
             args.push(Box::new(from));
         }
         if !f.categories.is_empty() {
             let marks = vec!["?"; f.categories.len()].join(",");
-            sql.push_str(&format!(" AND t.category IN ({marks})"));
+            cond.push_str(&format!(" AND t.category IN ({marks})"));
             args.extend(f.categories.iter().map(|c| Box::new(*c) as Box<dyn ToSql>));
         }
         if let Some(q) = f.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-            sql.push_str(" AND (t.title LIKE ? ESCAPE '\\' OR t.uploader LIKE ? ESCAPE '\\')");
+            cond.push_str(" AND (t.title LIKE ? ESCAPE '\\' OR t.uploader LIKE ? ESCAPE '\\')");
             let pattern = format!("%{}%", escape_like(q));
             args.push(Box::new(pattern.clone()));
             args.push(Box::new(pattern));
         }
         if f.free_only {
-            sql.push_str(" AND t.free IS NOT NULL");
+            cond.push_str(" AND t.free IS NOT NULL");
         }
         if !f.include_sticky {
-            sql.push_str(" AND t.sticky = 0");
+            cond.push_str(" AND t.sticky = 0");
         }
-        // Most seeded keeps the tracker's order, so it matches the site.
-        let order = match f.view {
-            View::Top => "p.rank",
-            _ => f.sort.order_by(),
-        };
-        sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
+        Self { from, cond, args }
+    }
+}
+
+impl Store {
+    pub fn list_torrents(&self, f: &Filter) -> Result<Vec<TorrentRow>> {
+        let now = chrono::Utc::now().timestamp();
         let limit = if f.limit == 0 {
             MAX_LIMIT
         } else {
             f.limit.min(MAX_LIMIT)
         };
-        // A model ranks everything that matches; the limit applies after.
+        let matching = Matching::new(f, now);
         let model = match (f.view, f.sort) {
             (View::Top, _) => None,
             (View::Ratio, _) => crate::rank::model("ratio"),
             (_, Sort::Model(name)) => crate::rank::model(name),
             _ => None,
         };
-        args.push(Box::new(if model.is_some() { u32::MAX } else { limit }));
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt
-            .query_map(params_from_iter(args.iter()), row_to_torrent)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if let Some(m) = model {
-            let history = self.rank_rows(&mut rows, m, now)?;
-            if f.view == View::Ratio {
-                use crate::rank::{RATIO_MIN_PER_SEEDER, leech_change, leech_per_seed};
-                rows.retain(|r| {
-                    r.leechers > 0 && leech_per_seed(r.seeders, r.leechers) >= RATIO_MIN_PER_SEEDER
-                });
-                for r in rows.iter_mut() {
-                    r.leech_change = history.get(&r.id).and_then(|s| leech_change(s, now));
-                }
-            }
-            rows.truncate(limit as usize);
-        }
+        let mut rows = if let Some(m) = model {
+            self.ranked_rows(matching, m, f.view == View::Ratio, limit, now)?
+        } else {
+            self.sorted_rows(matching, f, limit)?
+        };
         self.attach_others(&mut rows)?;
         self.attach_disk(&mut rows)?;
         Ok(rows)
     }
 
-    /// Score every row with `m` (counts as they are now, taste from all your marks) and
-    /// sort best first; rows the model can't score go last, newest first. Returns the
-    /// snapshots it used.
-    fn rank_rows(
+    /// The first `limit` matching torrents in the filter's order.
+    fn sorted_rows(&self, q: Matching, f: &Filter, limit: u32) -> Result<Vec<TorrentRow>> {
+        let Matching {
+            from,
+            cond,
+            mut args,
+        } = q;
+        args.push(Box::new(limit));
+        // Most seeded keeps the tracker's order, so it matches the site.
+        let order = match f.view {
+            View::Top => "p.rank",
+            _ => f.sort.order_by(),
+        };
+        // These come out of an index in order, or are few enough to sort as they are.
+        if matches!(f.view, View::Top | View::Marked(_)) || f.sort == Sort::Newest {
+            let sql = format!(
+                "SELECT {ROW_COLUMNS} FROM {from} {ROW_JOINS} WHERE {cond} ORDER BY {order} LIMIT ?"
+            );
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(args.iter()), row_to_torrent)?
+                .collect::<rusqlite::Result<_>>()?;
+            return Ok(rows);
+        }
+        // Everything has to be sorted: only the ids, then the rows that made the list.
+        let sql = format!(
+            "SELECT t.id FROM {from} LEFT JOIN ratings r ON r.torrent_id = t.id
+             WHERE {cond} ORDER BY {order} LIMIT ?"
+        );
+        let ids: Vec<u64> = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_map(params_from_iter(args.iter()), |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.rows_by_id(ids)
+    }
+
+    /// The torrents with these ids, in their order.
+    fn rows_by_id(&self, ids: impl IntoIterator<Item = u64>) -> Result<Vec<TorrentRow>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ROW_COLUMNS} FROM torrents t LEFT JOIN marks m ON m.torrent_id = t.id
+             {ROW_JOINS} WHERE t.id = ?1"
+        ))?;
+        let mut rows = Vec::new();
+        for id in ids {
+            rows.extend(stmt.query_row([id], row_to_torrent).optional()?);
+        }
+        Ok(rows)
+    }
+
+    /// The `limit` matching torrents `m` scores highest (counts as they are now, taste
+    /// from all your marks), best first; ones it can't score go last, newest first.
+    /// Every match is scored, but only those that make the list are read in full.
+    /// For the Ratio list, those not worth downloading for ratio are left out.
+    fn ranked_rows(
         &self,
-        rows: &mut [TorrentRow],
+        q: Matching,
         m: &crate::rank::Model,
+        ratio: bool,
+        limit: u32,
         now: i64,
-    ) -> Result<std::collections::HashMap<u64, Vec<crate::store::Snapshot>>> {
-        use crate::rank::{Ctx, Item, key};
-        let oldest = rows.iter().map(|r| r.uploaded_at).min().unwrap_or(now);
-        let history = self.snapshots_for_uploads(oldest, now)?;
-        let marks = crate::evaluate::marked(self, None)?;
-        let taste = crate::evaluate::taste_before(&marks, now + 1);
+    ) -> Result<Vec<TorrentRow>> {
+        use crate::evaluate::{ITEM_COLUMNS, item, marked, taste_before};
+        use crate::rank::{Ctx, Item, key, leech_change, worth_seeding};
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM {} WHERE {} ORDER BY t.uploaded_at DESC, t.id DESC",
+            q.from, q.cond
+        );
+        let mut items: Vec<Item> = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_map(params_from_iter(q.args.iter()), item)?
+            .collect::<rusqlite::Result<_>>()?;
+        if ratio {
+            items.retain(|it| worth_seeding(it.seeders, it.leechers));
+        }
+        let Some(oldest) = items.iter().map(|it| it.uploaded_at).min() else {
+            return Ok(Vec::new());
+        };
+        let history = if m.reads_history {
+            self.snapshots_for_uploads(oldest, now)?
+        } else {
+            Default::default()
+        };
+        let taste = if m.reads_taste {
+            taste_before(&marked(self, None)?, now + 1)
+        } else {
+            Default::default()
+        };
         let ctx = Ctx {
             now,
             history: &history,
             taste: &taste,
         };
-        for r in rows.iter_mut() {
-            let it = Item {
-                id: r.id,
-                uploaded_at: r.uploaded_at,
-                seeders: r.seeders,
-                leechers: r.leechers,
-                snatched: r.snatched,
-                size_bytes: r.size_bytes,
-                free: crate::rank::free_share(r.free.as_deref()),
-                category: r.category,
-                uploader: r.uploader.clone(),
-            };
-            r.score = (m.score)(&it, &ctx);
+        let mut scored: Vec<(Option<f64>, u64)> = items
+            .iter()
+            .map(|it| ((m.score)(it, &ctx), it.id))
+            .collect();
+        scored.sort_by(|a, b| key(b.0).total_cmp(&key(a.0)));
+        scored.truncate(limit as usize);
+        let scores: HashMap<u64, Option<f64>> = scored.iter().map(|&(s, id)| (id, s)).collect();
+        let mut rows = self.rows_by_id(scored.iter().map(|x| x.1))?;
+        for r in &mut rows {
+            r.score = scores[&r.id];
+            if ratio {
+                r.leech_change = history.get(&r.id).and_then(|s| leech_change(s, now));
+            }
         }
-        rows.sort_by(|a, b| key(b.score).total_cmp(&key(a.score)));
-        Ok(history)
+        Ok(rows)
     }
 
-    /// Fill `others` from every torrent sharing a release code with another.
+    /// How many torrents the Ratio list holds, without ranking them.
+    pub fn count_ratio(&self, now: i64) -> Result<usize> {
+        let f = Filter {
+            view: View::Ratio,
+            ..Default::default()
+        };
+        let q = Matching::new(&f, now);
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT t.seeders, t.leechers FROM {} WHERE {}",
+            q.from, q.cond
+        ))?;
+        let mut rows = stmt.query(params_from_iter(q.args.iter()))?;
+        let mut n = 0;
+        while let Some(r) = rows.next()? {
+            n += usize::from(crate::rank::worth_seeding(r.get(0)?, r.get(1)?));
+        }
+        Ok(n)
+    }
+
+    /// Fill `others` with the other torrents of each row's release code.
     fn attach_others(&self, rows: &mut [TorrentRow]) -> Result<()> {
-        if rows.iter().all(|r| r.release.is_none()) {
-            return Ok(());
-        }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT t.release, t.id, t.title, t.uploaded_at, m.state
+            "SELECT t.id, t.title, t.uploaded_at, m.state
              FROM torrents t LEFT JOIN marks m ON m.torrent_id = t.id
-             WHERE t.release IN (SELECT release FROM torrents WHERE release IS NOT NULL
-                                 GROUP BY release HAVING COUNT(*) > 1)
-             ORDER BY t.uploaded_at, t.id",
+             WHERE t.release = ?1 ORDER BY t.uploaded_at, t.id",
         )?;
-        let mut by_release: std::collections::HashMap<String, Vec<OtherUpload>> =
-            Default::default();
-        for row in stmt.query_map([], |r| {
-            let state: Option<String> = r.get(4)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                OtherUpload {
-                    id: r.get(1)?,
-                    title: r.get(2)?,
-                    uploaded_at: r.get(3)?,
-                    mark: state.as_deref().and_then(Mark::parse),
-                },
-            ))
-        })? {
-            let (release, other) = row?;
-            by_release.entry(release).or_default().push(other);
-        }
+        // Most codes have one upload. In a long list it is cheaper to learn which have
+        // more, from the index alone, than to look each one up.
+        let repeated: Option<HashSet<String>> = if rows.len() > LOOK_UP_EACH {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT release FROM torrents WHERE release IS NOT NULL
+                 GROUP BY release HAVING COUNT(*) > 1",
+            )?;
+            let codes = stmt.query_map([], |r| r.get(0))?;
+            Some(codes.collect::<rusqlite::Result<_>>()?)
+        } else {
+            None
+        };
+        let mut by_release: HashMap<String, Vec<OtherUpload>> = HashMap::new();
         for row in rows {
-            if let Some(all) = row.release.as_ref().and_then(|c| by_release.get(c)) {
-                row.others = all.iter().filter(|o| o.id != row.id).cloned().collect();
+            let Some(code) = &row.release else { continue };
+            if repeated.as_ref().is_some_and(|r| !r.contains(code)) {
+                continue;
             }
+            if !by_release.contains_key(code) {
+                let all = stmt
+                    .query_map([code], |r| {
+                        let state: Option<String> = r.get(3)?;
+                        Ok(OtherUpload {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            uploaded_at: r.get(2)?,
+                            mark: state.as_deref().and_then(Mark::parse),
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                by_release.insert(code.clone(), all);
+            }
+            let all = &by_release[code];
+            row.others = all.iter().filter(|o| o.id != row.id).cloned().collect();
         }
         Ok(())
     }
@@ -528,11 +631,7 @@ impl Store {
             downloaded: count(Mark::Downloaded),
             total: self.torrent_count()?,
             new_by_category,
-            oldest_uploaded_at: self.conn.query_row(
-                "SELECT MIN(uploaded_at) FROM torrents WHERE sticky = 0",
-                [],
-                |r| r.get(0),
-            )?,
+            oldest_uploaded_at: self.oldest_upload()?,
         })
     }
 }
@@ -913,5 +1012,59 @@ mod tests {
         assert_eq!(ids(&got), [1, 2]);
         assert!(got.iter().all(|r| r.score.is_some()));
         assert_eq!(View::parse("ratio"), Some(View::Ratio));
+        assert_eq!(s.count_ratio(now).unwrap(), 2, "counted as listed");
+    }
+
+    #[test]
+    fn every_sort_keeps_the_first_rows_and_breaks_ties_by_upload() {
+        let mut s = store();
+        s.upsert_torrents(&[t(5, 3, 2500, 50, "Sample five", false)], 5000)
+            .unwrap();
+        s.set_ratings(&[1], Some(4), 9).unwrap();
+        let first = |sort, limit| {
+            let f = Filter {
+                sort,
+                limit,
+                ..Default::default()
+            };
+            ids(&s.list_torrents(&f).unwrap())
+        };
+        assert_eq!(first(Sort::Seeders, 3), [5, 2, 1]);
+        assert_eq!(first(Sort::Leechers, 2), [3, 5], "all equal: newest first");
+        assert_eq!(first(Sort::Size, 1), [5]);
+        assert_eq!(first(Sort::Rating, 2), [1, 3], "rated first, then newest");
+        assert_eq!(first(Sort::Model("seeders"), 3), [5, 2, 1]);
+    }
+
+    #[test]
+    fn long_lists_name_other_uploads_like_short_ones() {
+        let mut s = Store::open_in_memory().unwrap();
+        let n = LOOK_UP_EACH as u64 + 10;
+        let rows: Vec<_> = (1..=n)
+            .map(|id| {
+                // The last two are one release; every other code is on its own.
+                let title = format!("ABC-{} x", 1000 + id.min(n - 1));
+                t(id, 1, 1000 + id as i64, 1, &title, false)
+            })
+            .collect();
+        s.upsert_torrents(&rows, 5000).unwrap();
+        s.set_marks(&[n], Some(Mark::Viewed), 9).unwrap();
+        let list = |limit| {
+            let f = Filter {
+                view: View::All,
+                limit,
+                ..Default::default()
+            };
+            s.list_torrents(&f).unwrap()
+        };
+        let (long, short) = (list(0), list(20));
+        assert!(long.len() > LOOK_UP_EACH);
+        assert_eq!(long[..20], short[..]);
+        assert_eq!(long[1].others.len(), 1);
+        assert_eq!(
+            (long[1].others[0].id, long[1].others[0].mark),
+            (n, Some(Mark::Viewed))
+        );
+        assert!(long[2..].iter().all(|r| r.others.is_empty()));
     }
 }

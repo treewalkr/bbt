@@ -10,7 +10,7 @@ use crate::metainfo::{self, Metainfo};
 use crate::moves;
 use crate::older;
 use crate::perf::{self, Perf};
-use crate::queries::{Filter, Mark, Sort, View};
+use crate::queries::{Filter, Mark, Sort, TorrentRow, View};
 use crate::queue::{DownloadRun, Gaps, Kind, Queue};
 use crate::refresh;
 use crate::store::Store;
@@ -21,14 +21,15 @@ use crate::transmission::{self, Transmission};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bbt_domain::{Details, parse_details_page, parse_list_page};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 
 pub struct AppState {
@@ -148,6 +149,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/rank/models", get(rank_models))
         .route("/api/rank/report", get(rank_report))
         .route("/api/torrents/{id}/details", get(details))
+        .route("/api/details/saved", post(saved_details))
         .route("/api/torrents/{id}/download", get(download))
         .route("/api/torrents/{id}/check", post(check))
         .route("/api/torrents/{id}/send", post(send))
@@ -218,25 +220,47 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 // revalidate every load, so a rebuilt server is picked up on a plain refresh.
 const NO_CACHE: (header::HeaderName, &str) = (header::CACHE_CONTROL, "no-cache");
 
-async fn index() -> impl IntoResponse {
-    ([NO_CACHE], Html(include_str!("../ui/index.html")))
+const PAGE: &str = include_str!("../ui/index.html");
+const STYLE: &str = include_str!("../ui/style.css");
+const SCRIPT: &str = include_str!("../ui/app.js");
+
+/// Names this build's UI. A browser that has it already gets a 304, not the files again,
+/// and keeps what it compiled from the script.
+static UI_TAG: LazyLock<String> = LazyLock::new(|| {
+    let mut hash = Sha256::new();
+    for file in [PAGE, STYLE, SCRIPT] {
+        hash.update(file);
+    }
+    let hex: String = hash.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("\"{hex}\"")
+});
+
+fn ui_file(asked: &HeaderMap, kind: &'static str, body: &'static str) -> Response {
+    let tag = UI_TAG.as_str();
+    let has_it = asked
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|tags| tags.contains(tag));
+    let headers = [NO_CACHE, (header::ETAG, tag)];
+    if has_it {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (headers, [(header::CONTENT_TYPE, kind)], body).into_response()
 }
 
-async fn style() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8"), NO_CACHE],
-        include_str!("../ui/style.css"),
-    )
+async fn index(asked: HeaderMap) -> Response {
+    ui_file(&asked, "text/html; charset=utf-8", PAGE)
 }
 
-async fn script() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            NO_CACHE,
-        ],
-        include_str!("../ui/app.js"),
-    )
+async fn style(asked: HeaderMap) -> Response {
+    ui_file(&asked, "text/css; charset=utf-8", STYLE)
+}
+
+async fn script(asked: HeaderMap) -> Response {
+    ui_file(&asked, "text/javascript; charset=utf-8", SCRIPT)
 }
 
 /// Icons and the manifest let a phone add bbt to its home screen as an app.
@@ -284,6 +308,7 @@ async fn summary(
 ) -> ApiResult<Value> {
     let store = s.store.lock().await;
     let sum = store.summary(q.from)?;
+    let now = chrono::Utc::now().timestamp();
     Ok(Json(json!({
         "counts": sum,
         "last_sync": store.last_sync()?,
@@ -292,13 +317,10 @@ async fn summary(
         "refresh": refresh::status(
             &store,
             &s.config.as_ref().map_or(refresh::Settings::off(), |c| c.refresh),
-            chrono::Utc::now().timestamp(),
+            now,
         )?,
         "ratio": {
-            "count": store.list_torrents(&Filter {
-                view: View::Ratio,
-                ..Default::default()
-            })?.len(),
+            "count": store.count_ratio(now)?,
         },
         "top": {
             "count": store.count_top_seeded()?,
@@ -370,13 +392,19 @@ impl TorrentsQuery {
     }
 }
 
+#[derive(Serialize)]
+struct TorrentsList {
+    torrents: Vec<TorrentRow>,
+}
+
 async fn torrents(
     State(s): State<Arc<AppState>>,
     Query(q): Query<TorrentsQuery>,
-) -> ApiResult<Value> {
+) -> ApiResult<TorrentsList> {
     let filter = q.into_filter()?;
-    let rows = s.store.lock().await.list_torrents(&filter)?;
-    Ok(Json(json!({ "torrents": rows })))
+    let torrents = s.store.lock().await.list_torrents(&filter)?;
+    // Written out as it is: by way of a `Value`, 5000 rows take twice as long.
+    Ok(Json(TorrentsList { torrents }))
 }
 
 #[derive(Deserialize)]
@@ -1025,6 +1053,21 @@ async fn details(
     Ok(Json(
         json!({ "images": d.images, "cached": false, "counts": counts_json(&d) }),
     ))
+}
+
+#[derive(Deserialize)]
+struct IdsBody {
+    ids: Vec<u64>,
+}
+
+/// The saved images of many torrents at once, by torrent id; those with nothing saved
+/// are left out. Never a tracker request.
+async fn saved_details(
+    State(s): State<Arc<AppState>>,
+    Json(body): Json<IdsBody>,
+) -> ApiResult<Value> {
+    let saved = s.store.lock().await.cached_images_of(&body.ids)?;
+    Ok(Json(json!({ "images": saved })))
 }
 
 /// Counts read under this many seconds ago are not read again.
@@ -1936,10 +1979,10 @@ mod tests {
     use crate::tracker::Client;
     use axum::body::Body;
     use axum::http::Request;
+    use axum::response::Html;
     use bbt_domain::ListedTorrent;
     use chrono::{TimeZone, Utc};
     use http_body_util::BodyExt;
-    use sha2::Digest;
     use tower::ServiceExt;
 
     /// Tests ask a tracker on this machine, so they need not space their requests.
@@ -1981,6 +2024,30 @@ mod tests {
             .upsert_torrents(&[torrent(1, 100), torrent(2, 200)], 300)
             .unwrap();
         (router(state), dir)
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_ui_is_not_sent_again() {
+        let (app, _dir) = app().await;
+        let get = |uri: &str, tag: Option<HeaderValue>| {
+            let mut req = Request::builder().uri(uri);
+            if let Some(tag) = tag {
+                req = req.header(header::IF_NONE_MATCH, tag);
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        for uri in ["/", "/app.js", "/style.css"] {
+            let first = get(uri, None).await.unwrap();
+            assert_eq!(first.status(), StatusCode::OK);
+            assert_eq!(first.headers()[header::CACHE_CONTROL], "no-cache");
+            let tag = first.headers()[header::ETAG].clone();
+            assert_eq!(
+                get(uri, Some(tag)).await.unwrap().status(),
+                StatusCode::NOT_MODIFIED
+            );
+            let old = HeaderValue::from_static("\"0123\"");
+            assert_eq!(get(uri, Some(old)).await.unwrap().status(), StatusCode::OK);
+        }
     }
 
     async fn call(
@@ -2235,6 +2302,14 @@ mod tests {
         let (st, v) = call(&app, "GET", "/api/torrents/1/details?saved=true", None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["images"], json!(["https://a/1.jpg"]));
+        let many = json!({ "ids": [2, 1, 9] });
+        let (st, all) = call(&app, "POST", "/api/details/saved", Some(many)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            all,
+            json!({ "images": { "1": v["images"] } }),
+            "only what is saved"
+        );
         let (st, v) = call(&app, "GET", "/api/torrents/2/details?saved=true", None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v, json!({"images": null, "cached": false}));

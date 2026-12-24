@@ -134,7 +134,7 @@ pub fn today(now: i64) -> String {
 pub fn coverage_from(store: &Store) -> Result<Option<i64>> {
     match store.get("older_frontier")?.and_then(|v| v.parse().ok()) {
         Some(t) => Ok(Some(t)),
-        None => Ok(store.summary(None)?.oldest_uploaded_at),
+        None => store.oldest_upload(),
     }
 }
 

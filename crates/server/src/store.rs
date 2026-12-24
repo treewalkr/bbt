@@ -3,6 +3,7 @@
 use anyhow::Result;
 use bbt_domain::{Counts, ListedTorrent, release_code};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -502,7 +503,8 @@ impl Store {
     }
 
     /// Snapshots at or before `until` of every torrent uploaded at or after
-    /// `uploaded_from`, oldest first.
+    /// `uploaded_from`, oldest first. The torrents lead (CROSS JOIN), so only their own
+    /// snapshots are read, each torrent's in the order they are stored in: by time.
     pub fn snapshots_for_uploads(
         &self,
         uploaded_from: i64,
@@ -511,8 +513,8 @@ impl Store {
         let mut out: std::collections::HashMap<u64, Vec<Snapshot>> = Default::default();
         let mut stmt = self.conn.prepare_cached(
             "SELECT s.torrent_id, s.at, s.seeders, s.leechers, s.snatched
-             FROM snapshots s JOIN torrents t ON t.id = s.torrent_id
-             WHERE t.uploaded_at >= ?1 AND s.at <= ?2 ORDER BY s.torrent_id, s.at",
+             FROM torrents t CROSS JOIN snapshots s ON s.torrent_id = t.id
+             WHERE t.uploaded_at >= ?1 AND s.at <= ?2",
         )?;
         let rows = stmt.query_map(params![uploaded_from, until], |r| {
             Ok((
@@ -574,13 +576,21 @@ impl Store {
     pub fn cached_images(&self, id: u64) -> Result<Option<Vec<String>>> {
         let json: Option<String> = self
             .conn
-            .query_row(
-                "SELECT images FROM details WHERE torrent_id = ?1",
-                [id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT images FROM details WHERE torrent_id = ?1")?
+            .query_row([id], |r| r.get(0))
             .optional()?;
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
+    /// `cached_images` of each of these torrents that has them.
+    pub fn cached_images_of(&self, ids: &[u64]) -> Result<BTreeMap<u64, Vec<String>>> {
+        let mut out = BTreeMap::new();
+        for &id in ids {
+            if let Some(images) = self.cached_images(id)? {
+                out.insert(id, images);
+            }
+        }
+        Ok(out)
     }
 
     pub fn save_images(&self, id: u64, images: &[String], now: i64) -> Result<()> {
@@ -598,6 +608,15 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM torrents WHERE sticky = 0 AND uploaded_at >= ?1",
             [t],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Upload time of the oldest non-sticky torrent, if there is one.
+    pub fn oldest_upload(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(uploaded_at) FROM torrents WHERE sticky = 0",
+            [],
             |r| r.get(0),
         )?)
     }
@@ -801,6 +820,13 @@ mod tests {
         assert_eq!(at(1), [(100, 5), (300, 8)], "unchanged at 200: no row");
         assert_eq!(at(2), [(100, 1), (200, 2)]);
         assert!(!snaps.contains_key(&3));
+        let uploaded = torrent(1, 5).uploaded_at.timestamp();
+        assert_eq!(s.snapshots_for_uploads(uploaded, 1_000).unwrap(), snaps);
+        assert!(
+            s.snapshots_for_uploads(uploaded + 1, 1_000)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             s.snapshots(&[1], 250).unwrap()[&1].len(),
             1,
