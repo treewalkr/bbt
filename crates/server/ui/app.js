@@ -151,8 +151,13 @@ function dayLabel(k) {
   if (k === yest) return "Yesterday";
   return new Date(k + "T12:00:00+07:00").toLocaleDateString("en-GB", {weekday:"short", day:"numeric", month:"short"});
 }
-const fmtTime = t => new Date(t * 1000).toLocaleTimeString("en-GB", {hour:"2-digit", minute:"2-digit", timeZone:"Asia/Bangkok"});
-const fmtWhen = t => new Date(t * 1000).toLocaleString("en-GB", {day:"numeric", month:"short", hour:"2-digit", minute:"2-digit", timeZone:"Asia/Bangkok"});
+// One formatter for all: making it is the slow part of writing a date, and a list writes thousands.
+function dateFmt(opts) {
+  const f = new Intl.DateTimeFormat("en-GB", {...opts, timeZone:"Asia/Bangkok"});
+  return t => Number.isFinite(t * 1000) ? f.format(t * 1000) : "";
+}
+const fmtTime = dateFmt({hour:"2-digit", minute:"2-digit"});
+const fmtWhen = dateFmt({day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"});
 function fmtAgo(t) {
   const m = (nowSec() - t) / 60;
   return m < 1 ? "just now" : m < 60 ? Math.round(m) + " min ago" : m < 1440 ? Math.round(m / 60) + " h ago" : Math.round(m / 1440) + " d ago";
@@ -217,10 +222,9 @@ function showOlder() {
 }
 function syncRange() {
   const on = dated();
-  $("#range").disabled = !on; $("#from").disabled = !on;
+  $("#range").disabled = !on; $("#from").disabled = !on; $("#sort").disabled = ownOrder();
+  for (const c of [$("#range"), $("#from"), $("#sort")]) c.closest(".field").classList.toggle("off", c.disabled);
   $("#rangeField").title = on ? "" : "From only filters New and Everything";
-  const own = ownOrder();
-  $("#sort").disabled = own;
   $("#sort").title = S.view === "top" ? "Most seeded keeps the tracker's order" : S.view === "ratio" ? "Ratio is ranked by its own score" : "";
 }
 
@@ -234,11 +238,11 @@ function listQuery() {
   if (S.sticky) p.set("sticky", "true");
   return p;
 }
-async function load() {
+async function load(summary) { // `summary`: one read just now, at start-up
   const seq = ++S.loadSeq;
   lastLoad = Date.now();
   try {
-    const [sum, list] = await Promise.all([api("GET", `/api/summary?from=${cutoff()}`), api("GET", `/api/torrents?${listQuery()}`)]);
+    const [sum, list] = await Promise.all([summary ?? api("GET", `/api/summary?from=${cutoff()}`), api("GET", `/api/torrents?${listQuery()}`)]);
     if (seq !== S.loadSeq) return;
     S.summary = sum; S.items = list.torrents;
     // The first summary failed at start-up: now the names are here, load again with them.
@@ -365,7 +369,25 @@ let shown = [];
    batches straight after, so a 5000-row list shows as fast as a short one. */
 const FIRST_ROWS = 150, FILL_ROWS = 200;
 let pending = null, fillT; // {items:[{key, it}], byDay}: rows not drawn yet, in list order
-const listHTML = (items, byDay) => S.grid ? items.map(cardHTML).join("") : items.map(it => rowHTML(it, byDay)).join("");
+const BLOCK_ROWS = 50; // rows the browser skips together while they are off screen (.rows)
+function listHTML(items, byDay) {
+  if (S.grid) return items.map(cardHTML).join("");
+  let html = "";
+  for (let i = 0; i < items.length; i += BLOCK_ROWS) {
+    const block = items.slice(i, i + BLOCK_ROWS);
+    html += `<div class="rows" role="presentation" style="--n:${block.length}">${block.map(it => rowHTML(it, byDay)).join("")}</div>`;
+  }
+  return html;
+}
+// A row leaves the list; its block must not hold its place.
+function dropRow(el) {
+  const block = el.closest(".rows");
+  el.remove();
+  if (!block) return;
+  const n = block.childElementCount;
+  if (!n) return block.remove();
+  block.style.setProperty("--n", n); block.classList.add("cut");
+}
 function gheadHTML(g) {
   const nNew = g.items.filter(i => !i.mark).length;
   return `<h3>${esc(g.label)}</h3>
@@ -374,10 +396,10 @@ function gheadHTML(g) {
 }
 const sectionHTML = (g, items, byDay) => `<section class="group" data-g="${esc(g.key)}"><div class="ghead">${gheadHTML(g)}</div>
       <div ${S.grid ? 'class="cards" ' : ""}role="listbox">${listHTML(items, byDay)}</div></section>`;
-function colheadHTML(byDay) {
-  if (S.grid) return "";
+const colheadHTML = byDay => S.grid ? "" : `<div class="colhead">${colheadCells(byDay)}</div>`;
+function colheadCells(byDay) {
   const total = S.summary?.counts.total ?? 0;
-  return `<div class="colhead"><span></span><span></span><span></span><span class="l">${S.view === "all" && total > flat.length && flat.length < 5000 ? `Title · ${flat.length} uploaded ${rangeText()}, of ${total} in bbt` : flat.length >= 5000 ? "Title · first 5000 shown" : "Title"}</span><span>Size</span><span class="c-stat">${stat()[0]}</span><span class="c-time">${byDay ? "Time" : "Age"}</span></div>`;
+  return `<span></span><span></span><span></span><span class="l">${S.view === "all" && total > flat.length && flat.length < 5000 ? `Title · ${flat.length} uploaded ${rangeText()}, of ${total} in bbt` : flat.length >= 5000 ? "Title · first 5000 shown" : "Title"}</span><span>Size</span><span class="c-stat">${stat()[0]}</span><span class="c-time">${byDay ? "Time" : "Age"}</span>`;
 }
 const sectionEl = key => main.querySelector(`.group[data-g="${CSS.escape(key)}"]`);
 // Draw up to n more of the waiting rows, each into its day's section (made when first needed).
@@ -406,6 +428,14 @@ function rowEl(id) {
   let el = main.querySelector(sel);
   if (!el && pending) { flushRows(); el = main.querySelector(sel); }
   return el;
+}
+// The drawn rows of these torrents. Finding one means looking through the page, so for more than
+// a few it is looked through once.
+function rowEls(ids) {
+  if (ids.length < 4) return new Map(ids.map(id => [id, main.querySelector(`[data-id="${id}"]`)]).filter(r => r[1]));
+  const want = new Set(ids), out = new Map();
+  for (const el of main.querySelectorAll("[data-id]")) { const id = +el.dataset.id; if (want.has(id)) out.set(id, el); }
+  return out;
 }
 // What follows the list. It waits for the last row: the older-page loader reads the
 // tracker when it scrolls into view, so it must never sit under a half-drawn list.
@@ -451,9 +481,10 @@ function render() {
     main.classList.toggle("has-colhead", !S.grid);
     main.classList.toggle("mixed", mixedView()); // the lists where states differ
     // Draw at once everything up to the focused torrent and past the bottom of the screen
-    // (rows are at least 40px tall, so this errs long), then the rest in batches.
+    // (a row is at least 79px tall, a line of posters more than 40px for each one in it unless
+    // the window is very wide), then the rest in batches.
     const focusAt = flat.findIndex(i => i.id === S.focus);
-    let budget = Math.max(FIRST_ROWS, focusAt + 60, Math.ceil((main.scrollTop + main.clientHeight) / 40) + 60);
+    let budget = Math.max(FIRST_ROWS, focusAt + 60, Math.ceil((main.scrollTop + main.clientHeight) / (S.grid ? 40 : 79)) + 60);
     const rest = [];
     let html = colheadHTML(byDay);
     for (const g of gs) {
@@ -479,12 +510,11 @@ function patchRows(ids) {
   if (!S.focus) S.focus = flat[0].id;
   const byDay = S.sort === "new" && !ownOrder(), byId = new Map(flat.map(i => [i.id, i]));
   if (pending) pending.items = pending.items.filter(p => byId.has(p.it.id));
-  for (const id of ids) {
-    const el = main.querySelector(`[data-id="${id}"]`), it = byId.get(id);
-    if (!el) continue;
-    if (!it) { el.remove(); continue; }
+  for (const [id, el] of rowEls(ids)) {
+    const it = byId.get(id);
+    if (!it) { dropRow(el); continue; }
     const img = el.querySelector(".poster img");
-    el.insertAdjacentHTML("afterend", listHTML([it], byDay));
+    el.insertAdjacentHTML("afterend", S.grid ? cardHTML(it) : rowHTML(it, byDay));
     const now = el.nextElementSibling; el.remove();
     const fresh = now.querySelector(".poster img");
     if (img && fresh && img.src === fresh.src) fresh.replaceWith(img); // no flash while it reloads
@@ -496,7 +526,7 @@ function patchRows(ids) {
     const g = gs.find(x => x.key === sec.dataset.g);
     if (!g) sec.remove(); else sec.querySelector(".ghead").innerHTML = gheadHTML(g);
   }
-  const ch = main.querySelector(".colhead"); if (ch) ch.outerHTML = colheadHTML(byDay);
+  const ch = main.querySelector(".colhead"); if (ch) ch.innerHTML = colheadCells(byDay);
   renderChrome();
 }
 function renderNav() {
@@ -674,7 +704,8 @@ async function loadHistory(id) {
 // Marks changed: other uploads' labels and histories are out of date.
 function marksChanged(ids, mark) {
   historyCache.clear(); activity = null;
-  for (const it of S.items) for (const o of it.others ?? []) if (ids.includes(o.id)) o.mark = mark;
+  const set = new Set(ids);
+  for (const it of S.items) for (const o of it.others ?? []) if (set.has(o.id)) o.mark = mark;
 }
 // Everything, searched for the release code, from the day of its oldest upload if that is outside the range.
 function showRelease(it) {
@@ -686,9 +717,10 @@ function showRelease(it) {
   S.q = $("#q").value = it.release;
   showView("all");
 }
+function showDrawer(on) { $("#drawer").classList.toggle("open", on); document.body.classList.toggle("details", on); }
 function openDrawer(id, {delay = 0, focus = false} = {}) {
   const was = $("#drawer").classList.contains("open");
-  S.drawer = id; $("#drawer").classList.add("open");
+  S.drawer = id; showDrawer(true);
   if (!was) scrollFocus(); // beside the list it narrows it, which moves the posters around
   clearTimeout(followT);
   peekDetails(id).then(hit => {
@@ -739,7 +771,7 @@ async function fetchDetails(id) {
 }
 function applyCounts(id, counts) {
   const it = S.items.find(i => i.id === id);
-  if (it) { Object.assign(it, counts); render(); }
+  if (it) { Object.assign(it, counts); patchRows([id]); }
 }
 // Read the details page again for live counts: one tracker request, only when asked.
 async function refreshCounts(id) {
@@ -756,7 +788,10 @@ async function refreshCounts(id) {
 function detailsChanged(id) {
   // A torrent without a tracker poster gets its first image as one once its details are in.
   const it = S.items.find(i => i.id === id);
-  if (it && !it.poster_url && posterUrl(it)) main.querySelectorAll(`[data-id="${id}"] > .poster:not(:has(img))`).forEach(p => p.outerHTML = poster(it));
+  if (it && !it.poster_url && posterUrl(it)) {
+    const p = main.querySelector(`[data-id="${id}"] > .poster`);
+    if (p && !p.querySelector("img")) p.outerHTML = poster(it);
+  }
   if (S.drawer === id) renderDrawer();
   if (SW.open && SW.cur === id) renderSwMedia();
   else if (SW.open) swPrefetch();
@@ -765,7 +800,7 @@ function detailsChanged(id) {
 function closeDrawer() {
   const inside = $("#drawer").contains(document.activeElement);
   const was = $("#drawer").classList.contains("open");
-  clearTimeout(followT); S.drawer = null; $("#drawer").classList.remove("open"); wants.delete("drawer");
+  clearTimeout(followT); S.drawer = null; showDrawer(false); wants.delete("drawer");
   if (was) scrollFocus();
   if (inside) main.focus({preventScroll: true});
 }
@@ -903,7 +938,7 @@ function checkHTML(it) {
   if (tx.has || (!can && seen?.in_client)) {
     const where = tx.has ? `${tx.has.added_at ? `Added ${fmtWhen(tx.has.added_at)}, ` : ""}${tx.has.doing}${tx.has.percent < 100 ? ` at ${tx.has.percent}%` : ""}, in <span class="p">${esc(tx.has.folder)}</span>.` : `On ${esc(diskWhere(seen))} at the last scan: <span class="p t">${esc(seen.path ?? seen.name)}</span>.`;
     return `<section class="check" aria-label="Download check"><div class="ck-head">${CK_ICON}<h5 tabindex="-1">This torrent is already in Transmission</h5><p>${where}</p></div>
-    <div class="ck-foot"><div class="acts">${it.mark === "downloaded" ? `<button class="primary" data-ck="close">Close</button>` : `<button class="primary" data-ck="keep">Mark Downloaded</button><button data-ck="cancel">Not now</button>`}</div><p class="hint">Nothing was sent: Transmission would only say it has it.</p></div></section>`;
+    <div class="ck-foot"><div class="acts${it.mark === "downloaded" ? " one" : ""}">${it.mark === "downloaded" ? `<button class="primary" data-ck="close">Close</button>` : `<button class="primary" data-ck="keep">Mark Downloaded</button><button data-ck="cancel">Not now</button>`}</div><p class="hint">Nothing was sent: Transmission would only say it has it.</p></div></section>`;
   }
   const owned = d.files.filter(f => f.copy), fresh = d.files.filter(f => !f.copy && !f.small), small = d.files.filter(f => f.small);
   const bytes = list => list.reduce((n, f) => n + f.size_bytes, 0), mainN = owned.length + fresh.length, haveAll = owned.length === mainN;
@@ -936,9 +971,9 @@ function checkHTML(it) {
     ${d.release.length ? `<div class="ck-group"><div class="ck-gh"><h6>Other uploads of this release<span>other files</span></h6></div>
       <ul class="ck-files">${d.release.map(r => `<li class="ck-file"><span class="f">${esc(r.name)}</span><span class="s">${fmtBytes(r.size_bytes)}</span><div class="ck-match"><b>${esc(diskWhere(r))}</b><span>${diskState(r)}</span><span class="p t">${esc(r.path ?? "")}</span></div></li>`).join("")}</ul></div>` : ""}
     ${fresh.length ? `<div class="ck-group"><div class="ck-gh"><h6>${owned.length ? "New to you" : "In this torrent"}<span>${plural(fresh.length, "file")} · ${fmtBytes(bytes(fresh))}</span></h6>${can && fresh.length > 1 ? `<div class="sets"><button class="linkbtn" data-cknew="all">all</button><button class="linkbtn" data-cknew="none">none</button></div>` : ""}</div>
-      ${shown.map(f => `<label class="ck-new">${can ? `<input type="checkbox" data-ckpick="${f.idx}" ${c.choice.get(f.idx) === "get" ? "checked" : ""}>` : "<i></i>"}<span class="f">${esc(ckBase(f.path))}</span><span class="s">${fmtBytes(f.size_bytes)}</span></label>`).join("")}
+      ${shown.map(f => `<label class="ck-new${can ? "" : " still"}">${can ? `<input type="checkbox" data-ckpick="${f.idx}" ${c.choice.get(f.idx) === "get" ? "checked" : ""}>` : "<i></i>"}<span class="f">${esc(ckBase(f.path))}</span><span class="s">${fmtBytes(f.size_bytes)}</span></label>`).join("")}
       ${fresh.length > CK_SHOW ? `<p class="ck-more"><button class="linkbtn" data-ck="more">${c.showAll ? "Show fewer" : `Show ${fresh.length - CK_SHOW} more`}</button></p>` : ""}</div>` : ""}
-    ${small.length ? `<div class="ck-group"><label class="ck-new lone">${can ? `<input type="checkbox" data-cksmall ${small.every(f => c.choice.get(f.idx) === "get") ? "checked" : ""}>` : "<i></i>"}<span class="f plain" title="${esc(small.slice(0, 12).map(f => ckBase(f.path)).join("\n"))}${small.length > 12 ? "\n…" : ""}">${plural(small.length, "smaller file")}</span><span class="s">${fmtBytes(bytes(small))}</span></label></div>` : ""}
+    ${small.length ? `<div class="ck-group"><label class="ck-new lone${can ? "" : " still"}">${can ? `<input type="checkbox" data-cksmall ${small.every(f => c.choice.get(f.idx) === "get") ? "checked" : ""}>` : "<i></i>"}<span class="f plain" title="${esc(small.slice(0, 12).map(f => ckBase(f.path)).join("\n"))}${small.length > 12 ? "\n…" : ""}">${plural(small.length, "smaller file")}</span><span class="s">${fmtBytes(bytes(small))}</span></label></div>` : ""}
     <div class="ck-foot">${foot}
       <p class="hint">${d.scanned_at ? `Compared with what the scan found ${fmtAgo(d.scanned_at)}.` : "No scan has looked at your disks yet, so bbt only knows what Transmission says."}</p>
     </div></section>`;
@@ -951,7 +986,7 @@ function ckToldHTML(c) {
     <div class="ck-group"><ul class="ck-files">${r.failed.map(f => `<li class="ck-file"><span class="f">${esc(ckBase(f.path))}</span><p class="ck-then t">Not used: ${esc(f.error.replace(/\.$/, ""))}.</p></li>`).join("")}</ul></div>
     <div class="ck-foot"><p class="ck-sum">Starting the torrent in Transmission downloads ${n === 1 ? "this file" : "these files"}. To try your copy again, remove the torrent there, then download it here once more.</p>
       ${r.reused ? `<p class="hint">Your copy of ${plural(r.reused, "other file")} is in place, and Transmission is checking it.</p>` : ""}
-      <div class="acts"><button class="primary" data-ck="seen">Mark Downloaded</button></div></div></section>`;
+      <div class="acts one"><button class="primary" data-ck="seen">Mark Downloaded</button></div></div></section>`;
 }
 // What became of a torrent sent with files taken from your copy.
 function ckSentText(t, r) {
@@ -1272,29 +1307,35 @@ function toast(msg, undo = true) {
 }
 const leaves = mark => !mixedView() && (unmarkedView() ? mark !== null : mark !== S.view);
 async function setMark(ids, mark, {advance = false} = {}) {
-  ids = ids.filter(id => S.items.some(i => i.id === id));
+  const here = new Set(S.items.map(i => i.id));
+  ids = ids.filter(id => here.has(id));
   if (!ids.length) return;
-  const idx = flat.findIndex(i => i.id === S.focus);
+  const idx = flat.findIndex(i => i.id === S.focus), set = new Set(ids);
   const leaving = leaves(mark);
   if (leaving || advance) {
-    const rest = flat.slice(idx + 1).find(i => !ids.includes(i.id)) || flat.slice(0, Math.max(idx, 0)).reverse().find(i => !ids.includes(i.id));
+    const rest = flat.slice(idx + 1).find(i => !set.has(i.id)) || flat.slice(0, Math.max(idx, 0)).reverse().find(i => !set.has(i.id));
     S.focus = leaving ? rest?.id ?? null : (flat[idx + 1]?.id ?? S.focus);
   }
   S.sel.clear();
+  // The rows leave while bbt saves the mark, not after it has: the key answers at once.
+  const nodes = leaving && ids.length < 60 && !reduced() ? [...rowEls(ids).values()] : [];
+  nodes.forEach(n => n.classList.add("leaving"));
+  const gone = nodes.length ? new Promise(r => setTimeout(r, 260)) : null;
   let res;
-  try { res = await api("POST", "/api/marks", {ids, mark}); }
-  catch (e) { toast(`Couldn't save. ${e.message}`, false); return load(); }
-  pushUndo({kind: "mark", previous: res.previous, mark});
+  try {
+    const save = api("POST", "/api/marks", {ids, mark});
+    saving = Promise.allSettled([saving, save]);
+    res = await save;
+  } catch (e) { nodes.forEach(n => n.classList.remove("leaving")); toast(`Couldn't save. ${e.message}`, false); return load(); }
+  const change = {kind: "mark", previous: res.previous, mark};
+  pushUndo(change);
   count(mark, ids.length);
-  const nodes = leaving ? ids.map(id => main.querySelector(`[data-id="${id}"]`)).filter(Boolean) : [];
-  const apply = () => {
-    marksChanged(ids, mark);
-    if (leaving) S.items = S.items.filter(i => !ids.includes(i.id));
-    else S.items.forEach(i => { if (ids.includes(i.id)) i.mark = mark; });
-    patchRows(ids); scrollFocus(); refreshSummary().then(() => document.querySelector(`.bin[data-mark="${mark}"]`)?.classList.add("bump"));
-  };
-  if (nodes.length && nodes.length < 60 && !matchMedia("(prefers-reduced-motion: reduce)").matches) { nodes.forEach(n => n.classList.add("leaving")); setTimeout(apply, 260); }
-  else apply();
+  await gone;
+  if (change.undone) return; // Undo was quicker: the list is loaded again, with them in it
+  marksChanged(ids, mark);
+  if (leaving) S.items = S.items.filter(i => !set.has(i.id));
+  else S.items.forEach(i => { if (set.has(i.id)) i.mark = mark; });
+  patchRows(ids); scrollFocus(); refreshSummary().then(() => document.querySelector(`.bin[data-mark="${mark}"]`)?.classList.add("bump"));
   const where = mark ? MARKS[mark].label : "New";
   toast(`${plural(ids.length, "torrent")} moved to ${where}`);
 }
@@ -1302,10 +1343,12 @@ async function setMark(ids, mark, {advance = false} = {}) {
 const UNDO_MAX = 50;
 function pushUndo(u) { if (u.previous?.length) { S.undos.push(u); if (S.undos.length > UNDO_MAX) S.undos.shift(); } }
 let undoChain = Promise.resolve();
-const undo = () => (undoChain = undoChain.then(undoOne)); // presses in a row undo one change each, in order
+let saving = Promise.resolve(); // marks on their way to bbt: Undo waits for them, or it would take back the change before
+const undo = () => (undoChain = undoChain.then(() => saving).then(undoOne)); // presses in a row undo one change each, in order
 async function undoOne() {
   const u = S.undos.pop();
   if (!u) return toast("Nothing left to undo", false);
+  u.undone = true;
   const {kind, previous: prev, mark} = u;
   if (kind === "mark") count(mark, -prev.length);
   const key = kind === "mark" ? "mark" : "stars";
@@ -1320,7 +1363,9 @@ async function undoOne() {
   toast(left ? `Change undone. ${plural(left, "more change")} to undo` : "Change undone. Nothing left to undo", left > 0);
 }
 const targets = () => S.sel.size ? [...S.sel] : S.focus ? [S.focus] : [];
-function scrollFocus() { if (S.focus) rowEl(S.focus)?.scrollIntoView({block:"nearest"}); }
+// Safari doesn't scroll to a row it hasn't drawn yet unless the list was laid out first: reading a size does that.
+function showRow(el) { if (el) { document.body.offsetHeight; el.scrollIntoView({block:"nearest"}); } }
+function scrollFocus() { if (S.focus) showRow(rowEl(S.focus)); }
 function gridCols() {
   const cards = [...main.querySelectorAll(".card")];
   if (!cards.length) return 1;
@@ -1334,7 +1379,7 @@ function move(d) {
   main.querySelector(".focus")?.classList.remove("focus");
   S.focus = n.id;
   const el = rowEl(n.id);
-  el?.classList.add("focus"); el?.scrollIntoView({block:"nearest"});
+  el?.classList.add("focus"); showRow(el);
   pick(); renderTarget(); announce(n);
   if (S.drawer) openDrawer(n.id, {delay: FOLLOW_MS});
 }
@@ -1582,13 +1627,13 @@ async function openSwipe() {
   if (!SW.order.length) return toast(`Nothing new to swipe ${rangeText()}. Pick an earlier From date.`, false);
   closeDrawer(); armRate(false);
   Object.assign(SW, {open:true, cur:null, drag:false, leaving:false}); SW.pending.clear();
-  $("#swipe").hidden = false; $("#vSwipe").ariaPressed = "true";
+  $("#swipe").hidden = false; document.body.classList.add("swiping"); $("#vSwipe").ariaPressed = "true";
   renderSwipe(); swHint(); $("#swipe").focus();
 }
 function closeSwipe() {
   if (!SW.open) return;
   SW.open = false; clearTimeout(SW.fetchT); armRate(false); wants.delete("stage");
-  $("#swipe").hidden = true; $("#vSwipe").ariaPressed = "false"; $("#swDeck").innerHTML = "";
+  $("#swipe").hidden = true; document.body.classList.remove("swiping"); $("#vSwipe").ariaPressed = "false"; $("#swDeck").innerHTML = "";
   $(".top").classList.remove("more"); $("#moreBtn").ariaExpanded = "false";
   const next = swPile()[0]; if (next) S.focus = next.id;
   render(); scrollFocus(); main.focus({preventScroll: true});
@@ -1940,21 +1985,27 @@ async function irRequeue({keep = false, undone = []} = {}) {
   irRenderList(); irRenderChips(); irRender();
   irWarm();
 }
-// Count images ahead: the saved screenshots of every torrent in the queue, a few at a time and
-// never a tracker read, so the totals and the tally are right and "Fewest images" can sort.
+// Count images ahead: the saved screenshots of every torrent in the queue, a few hundred torrents
+// per request and never a tracker read, so the totals and the tally are right and "Fewest images"
+// can sort.
+const WARM_BATCH = 400;
 async function irWarm() {
-  const run = ++IR.warmRun, todo = IR.Q.map(t => t.id);
-  IR.warmTotal = todo.filter(id => !detailsCache.has(id) && !peekMiss.has(id)).length; IR.warmDone = 0;
+  const run = ++IR.warmRun, todo = IR.Q.map(t => t.id).filter(id => !detailsCache.has(id) && !peekMiss.has(id));
+  IR.warmTotal = todo.length; IR.warmDone = 0;
   irRenderSum();
-  const worker = async () => {
-    let id;
-    while (run === IR.warmRun && (id = todo.shift()) != null) {
-      if (detailsCache.has(id) || peekMiss.has(id)) continue;
-      await peekDetails(id);
-      IR.warmDone++;
+  while (todo.length) {
+    const ids = todo.splice(0, WARM_BATCH);
+    let images;
+    try { ({images} = await api("POST", "/api/details/saved", {ids})); } catch { break; }
+    if (run !== IR.warmRun) return;
+    for (const id of ids) {
+      if (detailsCache.has(id)) continue; // looked up on its own meanwhile
+      if (images[id]) { detailsCache.set(id, {images: images[id], cached: true}); detailsChanged(id); }
+      else if (!detailsBusy.has(id)) peekMiss.add(id);
     }
-  };
-  await Promise.all([worker(), worker(), worker()]);
+    IR.warmDone += ids.length;
+    irRenderSum();
+  }
   if (run !== IR.warmRun) return;
   IR.warmTotal = IR.warmDone = 0;
   if (IR.order === "few" && !IR.error && !IR.loading) irResort();
@@ -2136,7 +2187,7 @@ function irRenderList() {
   if (id != null) $(`#irList [data-ti="${IR.byId.get(id)}"]`)?.focus();
 }
 function irUpdateLi(ti) {
-  const el = $("#irList").querySelector(`[data-ti="${ti}"]`);
+  const el = $("#irList").children[ti]; // drawn in the queue's order
   if (el) el.outerHTML = irLiHTML(ti, el.classList.contains("cur"));
 }
 function irMarkCurrent() {
@@ -2448,13 +2499,15 @@ const SYNC_TICK_MS = 4000;
 // Reload the list without moving what is on screen: torrents arriving above the first
 // visible row push it down, so scroll by the same amount.
 async function loadKeepingPlace() {
-  const top = main.getBoundingClientRect().top;
-  const anchor = [...main.querySelectorAll("[data-id]")].find(r => r.getBoundingClientRect().bottom > top);
+  const top = main.getBoundingClientRect().top, below = els => [...els].find(e => e.getBoundingClientRect().bottom > top);
+  // The block first, then the row in it: measuring rows that aren't drawn is slow in Safari.
+  const block = S.grid ? main : below(main.querySelectorAll(".rows"));
+  const anchor = block && below(block.querySelectorAll("[data-id]"));
   const id = anchor?.dataset.id, was = anchor?.getBoundingClientRect().top;
   await load();
   // Rows off screen are laid out at an estimated height (content-visibility), and those
   // near the screen take their real height a frame or two later: line up again each frame.
-  const put = () => { const now = id && rowEl(id); const d = now ? now.getBoundingClientRect().top - was : 0; if (d) main.scrollTop += d; return d; };
+  const put = () => { const now = id && rowEl(id); document.body.offsetHeight; const d = now ? now.getBoundingClientRect().top - was : 0; if (d) main.scrollTop += d; return d; };
   put();
   for (let i = 0; i < 4; i++) { await new Promise(r => requestAnimationFrame(r)); if (!put() && i) break; }
 }
@@ -2734,7 +2787,7 @@ $("#nowClose").onclick = () => setNow(false);
 
 /* ===== sync page ===== */
 const SP = {data: null, timer: null, busy: false};
-const fmtDay = t => new Date(t * 1000).toLocaleDateString("en-GB", {day:"numeric", month:"short", year:"numeric", timeZone:"Asia/Bangkok"});
+const fmtDay = dateFmt({day:"numeric", month:"short", year:"numeric"});
 const SP_KINDS = {sync:"Sync", top:"Most seeded", pass:"Counts, last 14 days", pass_old:"Counts, older", older:"Older page (scroll)", backfill:"Load older uploads"};
 const dayInput = t => new Date((t + ICT) * 1000).toISOString().slice(0, 10);
 const inputDay = v => Math.floor(Date.parse(v + "T00:00:00+07:00") / 1000);
@@ -3565,6 +3618,10 @@ $("#help").addEventListener("close", () => { stopCapture(); kbMsg("Click a key t
   armAway();
   if (localStorage.getItem(NOW_OPEN) === "1") setNow(true);
   $("#from").max = dayKey(nowSec());
+  // Asked together: none waits for another's answer.
+  const prefs = api("GET", "/api/prefs").catch(() => null); // without them, the local copy
+  let lv = sessionStorage.getItem("bbt_last_visit");
+  const visit = lv === null ? api("POST", "/api/visit").then(r => r.previous == null ? "" : String(r.previous), () => "") : null;
   await loadModels();
   const sort = localStorage.getItem("bbt_sort"), range = localStorage.getItem("bbt_range");
   if (sort && $(`#sort option[value="${sort}"]`)) S.sort = $("#sort").value = sort;
@@ -3573,27 +3630,21 @@ $("#help").addEventListener("close", () => { stopCapture(); kbMsg("Click a key t
   $("#customWrap").hidden = S.range !== "custom";
   setGrid(localStorage.getItem("bbt_grid") === "1");
   // "Since last visit" = the visit before this browser session, so reloads don't reset it.
-  let lv = sessionStorage.getItem("bbt_last_visit");
-  if (lv === null) {
-    try { const r = await api("POST", "/api/visit"); lv = r.previous == null ? "" : String(r.previous); }
-    catch { lv = ""; }
-    sessionStorage.setItem("bbt_last_visit", lv);
-  }
+  if (visit) sessionStorage.setItem("bbt_last_visit", lv = await visit);
   S.lastVisit = lv ? Number(lv) : null;
-  try { setCats((await api("GET", `/api/summary?from=${cutoff()}`)).categories); } catch { setCats([]); }
+  let summary;
+  try { summary = await api("GET", `/api/summary?from=${cutoff()}`); setCats(summary.categories); } catch { setCats([]); }
   S.cats = loadCats();
   // The database copy wins: it survives browser storage being cleared. Only once the
   // category names are known, or every saved id would be dropped as unknown.
-  if (catsOn()) try {
-    const prefs = await api("GET", "/api/prefs");
-    if (Array.isArray(prefs.categories)) {
-      S.cats = new Set(prefs.categories.filter(c => c in CATS));
-      localStorage.setItem("bbt_cats", JSON.stringify([...S.cats]));
-    } else if (localStorage.getItem("bbt_cats")) {
-      saveCats(); // first run with server prefs: keep what this browser had
-    }
-  } catch { /* keep the local copy */ }
-  await load();
+  const saved = catsOn() ? await prefs : null;
+  if (Array.isArray(saved?.categories)) {
+    S.cats = new Set(saved.categories.filter(c => c in CATS));
+    localStorage.setItem("bbt_cats", JSON.stringify([...S.cats]));
+  } else if (saved && localStorage.getItem("bbt_cats")) {
+    saveCats(); // first run with server prefs: keep what this browser had
+  }
+  await load(summary);
   checkSyncWait();
   maybeSyncOnOpen();
 })();

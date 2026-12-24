@@ -56,7 +56,9 @@ main:focus{outline:none}
 /* ---------- toolbar ---------- */
 .top{grid-area:top;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:12px 20px;border-bottom:1px solid var(--line)}
 .field{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
-.field:has(:disabled){opacity:.45;cursor:not-allowed}
+/* No :has() in this file: with one, the browser looks through every row of a long list again
+   whenever a word on the page changes (10 ms a step in a list of 5000). Classes say it instead. */
+.field.off{opacity:.45;cursor:not-allowed}
 .field select,.field input[type=date],.search input{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-s);padding:5px 8px;font-size:13px}
 .search{flex:1 1 160px;min-width:160px}
 .search input{width:100%}
@@ -83,10 +85,13 @@ main{grid-area:main;overflow:auto;scroll-padding:60px 0 20px}
 .ghead .act button{border:1px solid var(--line);background:none;border-radius:var(--r-s);padding:4px 10px;font-size:12px;color:var(--muted)}
 .ghead .act button:hover{color:var(--text);border-color:var(--muted)}
 
-.row{display:grid;grid-template-columns:4px 24px 48px minmax(0,1fr) 78px 64px 56px;align-items:center;gap:0 12px;padding:6px 20px 6px 0;min-height:var(--row);border-top:1px solid transparent;cursor:default;transition:background .1s;
-  /* Long lists: the browser skips laying out rows off screen (about half the redraw time).
-     The size it assumes for them is the content box: the 66px poster, as in a real row. */
-  content-visibility:auto;contain-intrinsic-size:auto 66px}
+.row{display:grid;grid-template-columns:4px 24px 48px minmax(0,1fr) 78px 64px 56px;align-items:center;gap:0 12px;padding:6px 20px 6px 0;min-height:var(--row);border-top:1px solid transparent;cursor:default;transition:background .1s}
+/* Long lists: rows come in blocks, and the browser skips the blocks off screen. By the block,
+   not by the row: Safari visits everything it could skip on each scroll, 5000 rows or 100 blocks.
+   A row is 79px (its 66px poster, padding, line); a block seen before keeps the height it had,
+   unless rows have left it since. */
+.rows{content-visibility:auto;contain-intrinsic-height:auto calc(var(--n)*79px)}
+.rows.cut{contain-intrinsic-height:calc(var(--n)*79px)}
 .row:hover{background:#221B2A}
 .row.focus{background:var(--raise)}
 .row .bar{align-self:stretch;background:var(--state,transparent)}
@@ -133,7 +138,6 @@ main.mixed .row[data-state=viewed] .title{color:var(--muted)}
 .colhead{position:sticky;top:0;z-index:3;display:grid;grid-template-columns:4px 24px 48px minmax(0,1fr) 78px 64px 56px;gap:0 12px;padding:6px 20px 6px 0;font-size:11px;color:var(--faint);background:var(--ink);border-bottom:1px solid var(--line)}
 .colhead span{text-align:right}
 .colhead span.l{text-align:left}
-.colhead + .group .ghead{top:27px}
 main.has-colhead .ghead{top:27px}
 
 /* grid mode */
@@ -195,16 +199,16 @@ main.mixed .card[data-state=viewed]{opacity:.72}
 /* With room to spare, details sit beside the list as a column instead of covering it
    (narrower screens keep it on top, so the list stays at least 500px wide). */
 @media (min-width:1100px){
-  body:has(.drawer.open){grid-template-columns:220px minmax(0,1fr) 380px;grid-template-areas:"rail top drawer" "rail main drawer" "rail bar drawer"}
+  body.details{grid-template-columns:220px minmax(0,1fr) 380px;grid-template-areas:"rail top drawer" "rail main drawer" "rail bar drawer"}
   .drawer{display:none}
   .drawer.open{display:block;position:static;grid-area:drawer;width:auto;min-height:0;box-shadow:none;transition:none}
   /* the bins have less room beside it: the compact layout, as on narrower screens */
-  body:has(.drawer.open) .bin{grid-template-columns:auto 1fr;grid-template-areas:"k c" "l l";gap:4px 8px;padding:8px 10px}
-  body:has(.drawer.open) .bin kbd{grid-area:k}
-  body:has(.drawer.open) .bin .count{grid-area:c;justify-self:end;font-size:18px;line-height:1}
-  body:has(.drawer.open) .bin .lbl{grid-area:l;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  body:has(.drawer.open) .bin .lbl small{display:none}
-  body:has(.drawer.open) .target{width:110px}
+  body.details .bin{grid-template-columns:auto 1fr;grid-template-areas:"k c" "l l";gap:4px 8px;padding:8px 10px}
+  body.details .bin kbd{grid-area:k}
+  body.details .bin .count{grid-area:c;justify-self:end;font-size:18px;line-height:1}
+  body.details .bin .lbl{grid-area:l;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  body.details .bin .lbl small{display:none}
+  body.details .target{width:110px}
 }
 .drawer .in{height:100%;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:14px}
 .drawer header{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)}
@@ -315,10 +319,10 @@ button.tag{font:inherit;font-size:11px;line-height:16px;cursor:pointer}
 .ck-new.lone{border-top:0}
 .ck-new input{accent-color:var(--text);align-self:center;margin:0}
 .ck-new i{width:0;margin-right:-10px}
-.ck-new:has(i){cursor:default}
+.ck-new.still{cursor:default}
 .ck-new .f{overflow-wrap:anywhere}
 .ck-new .s{color:var(--muted);white-space:nowrap}
-.ck-new:has(input:not(:checked)) .f{color:var(--faint);text-decoration:line-through}
+.ck-new input:not(:checked) ~ .f{color:var(--faint);text-decoration:line-through}
 .ck-more{margin:8px 0 2px;font-size:12px;color:var(--muted)}
 .ck-foot{position:sticky;bottom:0;margin-top:12px;padding:12px 14px 14px;background:var(--ink);border-top:1px solid var(--line);border-radius:0 0 10px 10px;display:flex;flex-direction:column;gap:8px}
 .ck-foot p{margin:0}
@@ -327,7 +331,7 @@ button.tag{font:inherit;font-size:11px;line-height:16px;cursor:pointer}
 .ck-space{font-size:12px;color:var(--muted)}
 .ck-space.over{color:var(--watch)}
 .drawer .ck-foot .acts{grid-template-columns:1fr auto}
-.drawer .ck-foot .acts:has(> :only-child){grid-template-columns:1fr}
+.drawer .ck-foot .acts.one{grid-template-columns:1fr}
 .drawer .acts button:disabled{opacity:.55;cursor:default}
 .ck-foot .hint{font-size:12px;color:var(--faint)}
 .ck-err,.ck-warn{padding:8px 10px;border:1px solid;border-radius:var(--r-s);font-size:13px;display:flex;gap:8px;align-items:flex-start}
@@ -679,7 +683,7 @@ dialog .foot button{border:1px solid var(--line);background:var(--raise);border-
 .sw-hint{margin:0;min-height:30px;font-size:12px;color:var(--faint);text-align:center}
 .sw-hint.rating{color:var(--watch)}
 .sw-done{position:absolute;inset:0;display:grid;place-content:center;padding:20px}
-body:has(#swipe:not([hidden])) .toast{bottom:12px}
+body.swiping .toast{bottom:12px}
 /* Added to a phone's home screen, bbt runs full screen: keep the bottom controls clear of the home indicator. */
 .bar-wrap{padding-bottom:calc(10px + env(safe-area-inset-bottom))}
 .swipe{padding-bottom:calc(18px + env(safe-area-inset-bottom))}
@@ -772,7 +776,7 @@ main.blind .row.focus .bar{background:transparent}
 }
 /* Without the sidebar there is room for the details beside the list from 880px. */
 @media (min-width:880px){
-  body.norail:has(.drawer.open){grid-template-columns:minmax(0,1fr) 380px;grid-template-areas:"top drawer" "main drawer" "bar drawer"}
+  body.norail.details{grid-template-columns:minmax(0,1fr) 380px;grid-template-areas:"top drawer" "main drawer" "bar drawer"}
   body.norail .drawer{display:none}
   body.norail .drawer.open{display:block;position:static;grid-area:drawer;width:auto;min-height:0;box-shadow:none;transition:none}
 }
@@ -783,7 +787,7 @@ main.blind .row.focus .bar{background:transparent}
   .railclose{display:grid;place-items:center;margin-left:auto;width:44px;height:44px;border:0;background:none;color:var(--muted);border-radius:var(--r-s)}
   /* Column labels say little on a phone; day headers stay one solid line. */
   .colhead{display:none}
-  main.has-colhead .ghead,.colhead + .group .ghead{top:0}
+  main.has-colhead .ghead{top:0}
   .ghead{background:var(--ink);flex-wrap:wrap;row-gap:6px}
   .ghead h3{white-space:nowrap}
 }
