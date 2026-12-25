@@ -929,6 +929,12 @@ function ckFileHTML(id, f, c) {
     ${ckCanPick(c.data) ? `<div class="ck-choice" role="radiogroup" aria-label="${esc(ckBase(f.path))}">${opts.map(([o, label]) => `<label><input type="radio" name="ck${id}-${f.idx}" value="${o}" data-ckfile="${f.idx}" ${pick === o ? "checked" : ""}><span>${label}</span></label>`).join("")}</div>
     <p class="ck-then">${then}</p>` : ""}</li>`;
 }
+// In the check: how to get the helper that puts your copy in place.
+function ckHelper(a) {
+  if (hpBusy(a)) return "Starting bbt's helper, which does that. It scans your disks first…";
+  if (hpCan(a)) return `That needs bbt's helper, which isn't running. <button class="linkbtn" data-hp>Start it</button>${HP.error ? ` ${esc(HP.error)}` : ""}`;
+  return `That needs bbt's helper. To start it with a button, run this once on the Mac that has Transmission, in bbt's folder: <code>${HP_SETUP}</code>. Then <button class="linkbtn" data-ck="again">check again</button>.`;
+}
 function checkHTML(it) {
   const c = CK.get(it.id);
   if (!c?.data) return "";
@@ -957,7 +963,7 @@ function checkHTML(it) {
       ${!t.bytes || !room ? "" : `<p class="ck-space${over ? " over" : ""}">${over ? `That is ${fmtBytes(t.bytes - room.free_bytes)} more than the ${fmtBytes(room.free_bytes)} free in ` : `Takes ${fmtBytes(t.bytes)} of the ${fmtBytes(room.free_bytes)} free in `}<span class="p">${esc(room.folder)}</span>.</p>`}
       <div class="acts">${nothing ? `<button class="primary" data-ck="keep">Mark Downloaded, send nothing</button>` : `<button class="primary" data-ck="send" ${sending ? "disabled" : ""}>${sending ? "Sending…" : c.error ? "Try again" : "Send to Transmission"}</button>`}<button data-ck="cancel">Not now</button></div>
       ${t.skip && !nothing ? `<p class="hint">A skipped file can still leave a few MB on disk where it shares a piece with a file you download.</p>` : ""}
-      ${usable.length && !helper ? `<p class="hint">bbt could seed ${usable.length === 1 ? "the file you have" : `${usable.length} of the files you have`} from your copy, with no download and no second copy on disk. That needs its helper running on the Mac that has Transmission, started in bbt's folder with <code>cargo run --release -p bbt-server -- agent</code>. <button class="linkbtn" data-ck="again">Check again</button></p>` : ""}`
+      ${usable.length && !helper ? `<p class="hint">bbt could seed ${usable.length === 1 ? "the file you have" : `${usable.length} of the files you have`} from your copy, with no download and no second copy on disk. ${ckHelper(d.agent)}</p>` : ""}`
     : `
       <p class="ck-warn" role="status">${CK_ICON}<span>${tx.on ? esc(tx.error) : "bbt has no address for Transmission (TRANSMISSION_RPC_URL in .env)."} Without it bbt can't leave files out. <button class="linkbtn" data-ck="again">Check again</button></span></p>
       <p class="ck-sum">Saving the .torrent file downloads <b>every file, ${fmtBytes(all)}</b>.</p>
@@ -3081,7 +3087,7 @@ function twHTML() {
   // While a run is going its own files are listed above, as they are worked through.
   const busy = new Set(twRunning() ? d.run.steps.flatMap(s => [`${s.keep.hash}:${s.keep.idx}`, `${s.other.hash}:${s.other.idx}`]) : []);
   const shown = d.groups.map((g, gi) => [g, gi]).filter(([g]) => !g.files.some(f => busy.has(`${f.hash}:${f.idx}`)));
-  const helper = d.agent.on ? "" : `<div class="tw-note off">${CK_ICON}<h5>bbt's helper isn't running, so bbt can look but not touch</h5><p>Start it on the Mac that has Transmission, in bbt's folder:</p><pre>cargo run --release -p bbt-server -- agent</pre></div>`;
+  const helper = d.agent.on ? "" : `<div class="tw-note off">${CK_ICON}<h5>bbt's helper isn't running, so bbt can look but not touch</h5>${hpHTML(d.agent)}</div>`;
   const client = d.agent.on && twCant() ? `<div class="tw-note off">${CK_ICON}<h5>Transmission isn't answering</h5><p>${esc(twCant())}</p></div>` : "";
   const secs = TW_SECTIONS.map(([key, title, sub]) => {
     const list = shown.filter(([g]) => twSection(g) === key);
@@ -3121,6 +3127,43 @@ function twAskHTML() {
     ${TW.askError ? `<p class="ck-err" role="alert">${CK_ICON}<span>${esc(TW.askError)}</span></p>` : ""}
     <div class="foot"><button type="button" data-tw="close">Not yet</button><button type="button" class="${rm ? "danger" : "primary"}" data-tw="go" ${TW.sending ? "disabled" : ""}>${TW.sending ? "Starting…" : verb}</button></div>`;
 }
+/* ----- bbt's helper: the part that runs on the Mac with the disks -----
+   Every page that needs it is told {on, can_start, starting}. Once the Mac was set up for it,
+   a button starts it. Before that, the command that sets it up is shown. */
+const HP = {busy: false, error: ""};
+const HP_SETUP = "cargo run --release -p bbt-server -- agent --install";
+const hpBusy = a => HP.busy || !!a?.starting;
+const hpCan = a => !!a?.can_start || hpBusy(a);
+function hpHTML(a, label = "Start the helper") {
+  if (!hpCan(a)) return `<p>To start it with a button, run this once on the Mac that has Transmission, in bbt's folder:</p><pre>${HP_SETUP}</pre>`;
+  return `<p><button type="button" class="primary" data-hp ${hpBusy(a) ? "disabled" : ""}>${hpBusy(a) ? "Starting…" : label}</button></p>
+    <p class="hint" role="status">${hpBusy(a) ? "Starting it on the Mac. It scans your disks first. After an update of bbt it is also built first, which takes a minute or two." : "It scans your disks once when it starts, and stays until you log out of the Mac."}</p>
+    ${HP.error && !hpBusy(a) ? `<p class="ck-err" role="alert">${CK_ICON}<span>${esc(HP.error)}</span></p>` : ""}`;
+}
+function hpDraw() {
+  if ($("#diskPage").open) renderDiskPage();
+  for (const [id, c] of CK) if (c.data) ckChanged(id);
+}
+// Start it, and follow it until it takes work or has stopped again. True when it is there.
+async function hpStart() {
+  if (HP.busy) return false;
+  HP.busy = true; HP.error = ""; hideToast(); hpDraw();
+  let on = false;
+  try {
+    let a = await api("POST", "/api/agent/start", {});
+    while (!a.on && a.starting) { await new Promise(r => setTimeout(r, 1000)); a = await api("GET", "/api/agent"); }
+    if (!a.on) throw new Error(`bbt's helper stopped before it was ready.${a.said ? ` It said: ${a.said}` : ""}`);
+    on = true;
+  } catch (e) { HP.error = e.message; }
+  HP.busy = false;
+  // A download check that is open keeps your choices, and can now offer your copies.
+  if (on) for (const c of CK.values()) if (c.data) c.data.agent = {on: true};
+  if ($("#diskPage").open) await dkReload();
+  hpDraw();
+  toast(on ? "bbt's helper is running." : HP.error, false);
+  return on;
+}
+document.addEventListener("click", e => { if (e.target.closest("[data-hp]")) hpStart(); });
 async function twLoad() {
   try { TW.data = await api("GET", "/api/dedup"); TW.error = null; }
   catch (e) { TW.error = e.message; }
@@ -3141,7 +3184,7 @@ async function twAct(act) {
   else if (act === "close") $("#twAsk").close();
   else if (act === "stop") { try { await api("POST", "/api/dedup/stop", {}); await twLoad(); renderTwice(); } catch (e) { toast(e.message, false); } }
   else if (act === "look") {
-    TW.looking = true; renderTwice();
+    TW.looking = true; renderDiskPage();
     try { await api("POST", "/api/agent/scan", {}); } catch (e) { toast(e.message, false); }
     TW.looking = false; await dkReload();
   } else if (act === "go") {
@@ -3236,7 +3279,7 @@ function mvRun() {
 }
 function mvNote() {
   if (MV.error || mvRunning() || !MV.data) return MV.error ? `<div class="tw-note off">${CK_ICON}<h5>Moving isn't available</h5><p>${esc(MV.error)}</p></div>` : "";
-  if (!MV.data.agent.on) return `<div class="tw-note off">${CK_ICON}<h5>bbt's helper isn't running, so nothing can be moved</h5><p>Start it on the Mac that has Transmission, in bbt's folder:</p><pre>cargo run --release -p bbt-server -- agent</pre></div>`;
+  if (!MV.data.agent.on) return `<div class="tw-note off">${CK_ICON}<h5>bbt's helper isn't running, so nothing can be moved</h5>${hpHTML(MV.data.agent)}</div>`;
   const cant = mvCant();
   return cant ? `<div class="tw-note off">${CK_ICON}<h5>${cant[0]}</h5><p>${esc(cant[1])}</p></div>` : "";
 }
@@ -3350,16 +3393,21 @@ function dkFind(d) {
     <label class="sr" for="dkSortSel">Order</label><select id="dkSortSel">${Object.entries(DK_SORTS).map(([k, l]) => `<option value="${k}" ${DK.sort === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
     <div id="dkList"></div><div id="mvPlan"></div></section>`;
 }
-const DK_HOWTO = `<p>bbt can't see your disks from where it runs. On the Mac that has Transmission, in bbt's folder, run:</p><pre>cargo run --release -p bbt-server -- scan</pre>
-  <p class="hint">It reads Transmission's own records and looks for each torrent's files. It changes nothing on any disk, and asks the tracker nothing. Run it again when drives or torrents change; add <code>--dry-run</code> to see what it would send.</p>
-  <p class="hint">With <code>agent</code> in place of <code>scan</code> it scans and then stays. That is what lets a download use a file you already have ("Use my copy" in the download check), and lets bbt move torrents and free the room of files held twice, above.</p>`;
+// How to have the disks looked at: a button once the helper is there or can be started.
+function dkHowto() {
+  const a = TW.data?.agent, busy = TW.looking || twRunning() || mvRunning();
+  const reads = `<p class="hint">A scan reads Transmission's own records and looks for each torrent's files. It changes nothing on any disk, and asks the tracker nothing. Scan again when drives or torrents change.</p>`;
+  if (a?.on) return `<p>bbt's helper scans them on the Mac that has Transmission.</p><p><button type="button" class="primary" data-tw="look" ${busy ? "disabled" : ""}>${TW.looking ? "Scanning…" : "Scan my disks"}</button></p>${reads}`;
+  return `<p>bbt can't see your disks from where it runs. Its helper can, on the Mac that has Transmission.${hpCan(a) ? " It isn't running." : ""}</p>${hpHTML(a, "Start it and scan")}${reads}
+  <p class="hint">The helper is also what lets a download use a file you already have ("Use my copy" in the download check), and lets bbt move torrents and free the room of files held twice.${hpCan(a) ? "" : ` To scan just once, without it: <code>cargo run --release -p bbt-server -- scan</code>`}</p>`;
+}
 function renderDiskPage() {
   const d = DK.data; if (!d) return;
   $("#dkWhen").textContent = d.scanned_at ? `Disks looked at ${fmtAgo(d.scanned_at)}` : "";
   renderDkActs();
-  if (!d.held.length) { $("#dkBody").innerHTML = `<section class="sp-card"><h4>Nothing here yet</h4>${DK_HOWTO}</section>`; return; }
-  $("#dkBody").innerHTML = (d.scanned_at ? dkDrives(d) : `<section class="sp-card"><h4>Disks not looked at yet</h4>${DK_HOWTO}</section>`) + dkFind(d) + `<div id="twBox"></div>`
-    + (d.scanned_at ? `<section class="sp-card"><h4>Look again</h4>${DK_HOWTO}</section>` : "");
+  if (!d.held.length) { $("#dkBody").innerHTML = `<section class="sp-card"><h4>Nothing here yet</h4>${dkHowto()}</section>`; return; }
+  $("#dkBody").innerHTML = (d.scanned_at ? dkDrives(d) : `<section class="sp-card"><h4>Disks not looked at yet</h4>${dkHowto()}</section>`) + dkFind(d) + `<div id="twBox"></div>`
+    + (d.scanned_at ? `<section class="sp-card"><h4>Look again</h4>${dkHowto()}</section>` : "");
   renderTwice(); renderMoves();
 }
 /* ----- clear scan results: bbt forgets what it found, and touches no disk ----- */
@@ -3393,6 +3441,7 @@ async function openDiskPage() {
   if (!dlg.open) dlg.showModal();
   await dkReload();
   twWatch(); mvWatch();
+  if (TW.data?.agent.starting) hpStart(); // asked for elsewhere: follow it here too
 }
 $("#dkBtn").onclick = openDiskPage;
 $("#diskPage").addEventListener("close", () => { clearTimeout(TW.timer); clearTimeout(MV.timer); if (location.hash === "#disks") history.replaceState(null, "", location.pathname); });

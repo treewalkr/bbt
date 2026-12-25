@@ -53,7 +53,7 @@ bbt can keep a catalog of the torrents you have: which drive each is on, in whic
 cargo run --release -p bbt-server -- scan
 ```
 
-`scan` reads Transmission's own records (Transmission need not be running) and checks that each torrent's files are where Transmission says, at their full size. The records also say, file by file, what Transmission has finished downloading and checking, so bbt knows an unfinished file from a whole one even on a drive that is unplugged. It writes nothing to any disk and asks the tracker nothing. It then tells bbt, at `http://localhost:24781` unless `--server` says otherwise. `--dry-run` prints what it found and sends nothing; `--client-dir` names Transmission's folder if it is not in the usual place. Run it again whenever torrents or drives change.
+`scan` reads Transmission's own records (Transmission need not be running) and checks that each torrent's files are where Transmission says, at their full size. The records also say, file by file, what Transmission has finished downloading and checking, so bbt knows an unfinished file from a whole one even on a drive that is unplugged. It writes nothing to any disk and asks the tracker nothing. It then tells bbt, at `http://localhost:24781` unless `--server` says otherwise. `--dry-run` prints what it found and sends nothing; `--client-dir` names Transmission's folder if it is not in the usual place. Run it again whenever torrents or drives change, or set up [a button](#start-the-helper-with-a-button) for it.
 
 What bbt keeps:
 
@@ -139,7 +139,21 @@ The server can't reach your disks, so this is done by a helper that runs beside 
 
 It scans once, as `scan` does, then stays and waits for work from bbt (`--server` and `--client-dir` as for `scan`). It asks bbt; nothing new listens on your Mac. Before it touches anything it looks the file up in Transmission's own records, takes it only if Transmission has finished it, and for Use my copy never replaces a file that is already there. The same helper [moves torrents](#move-torrents) and frees the room of files [held twice](#held-twice).
 
-The option shows when the copy is in a torrent Transmission still has, the last scan found it, it sits on the drive Transmission downloads to, and that drive is APFS. A copy on an external exFAT or NTFS drive can only be skipped or downloaded again. bbt suggests Use my copy for an Identical file. For a Same size file you can choose it yourself: it is the way to find out.
+#### Start the helper with a button
+
+A web page can't start a program on your Mac, so this is set up once, in bbt's folder, with bbt running:
+
+    cargo run --release -p bbt-server -- agent --install
+
+From then on the Disks page and the download check have a button that starts the helper, and with it a scan. Once the helper is there, **Scan my disks** has it scan again. It stays until you log out, and is not started when you log in.
+
+Setting it up starts nothing and looks at no disk. It writes `~/Library/LaunchAgents/bbt.helper.plist`, which has macOS watch `helper/ask`, a folder next to the database. The button makes bbt leave a file there, and macOS then runs the command above without `--install`. bbt can only ask for the start: what is run is in that file on your Mac. The helper is built first if bbt has changed, so the first start after an update takes a minute or two. What it says goes to `helper/helper.log`; if it stops before it is ready, the page shows the last lines. macOS may ask once whether it may read a removable drive.
+
+Run it again if you move bbt's folder. `--data` names the folder of the database if bbt can't find it, and `--server` and `--client-dir` are passed on to the helper. `agent --uninstall` takes it all back, and stops a helper that was started this way.
+
+#### What it needs, and what happens
+
+**Use my copy** shows when the copy is in a torrent Transmission still has, the last scan found it, it sits on the drive Transmission downloads to, and that drive is APFS. A copy on an external exFAT or NTFS drive can only be skipped or downloaded again. bbt suggests Use my copy for an Identical file. For a Same size file you can choose it yourself: it is the way to find out.
 
 What happens when you send:
 
