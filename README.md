@@ -23,6 +23,10 @@ addresses only, so other machines can't reach it. `docker compose logs -f` shows
 log; `docker compose down` stops it. To run without Docker against the same database,
 set `BBT_DB=data/bbt.db` in `.env`.
 
+### Under another name
+
+bbt answers to `localhost` and to plain IP addresses. If you open it by another name, such as a Tailscale name, put that in `.env`, for example `BBT_HOSTS=mac.example.ts.net`, and start bbt again. Any other name is refused, and so are requests sent by other sites' pages: a web site open in your browser can reach this computer too, and must not be able to read your lists or start anything.
+
 ### On your phone
 
 Open bbt in Safari (iPhone) or Chrome (Android) and choose **Add to Home Screen**. It gets its own icon and opens full screen, without the browser bar.

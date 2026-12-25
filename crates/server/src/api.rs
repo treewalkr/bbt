@@ -4,6 +4,7 @@ use crate::agent;
 use crate::catalog::{Applied, Report};
 use crate::config::{self, Config};
 use crate::dedup;
+use crate::guard;
 use crate::hosts;
 use crate::images::ImageCache;
 use crate::metainfo::{self, Metainfo};
@@ -184,10 +185,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/catalog/scan",
             post(catalog_scan).layer(DefaultBodyLimit::max(CATALOG_BODY_MAX)),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard::check,
+        ))
         .with_state(state)
 }
 
-pub struct ApiError(StatusCode, String);
+pub struct ApiError(pub(crate) StatusCode, pub(crate) String);
 
 impl ApiError {
     fn bad_request(msg: impl Into<String>) -> Self {
@@ -2554,6 +2559,7 @@ mod tests {
             device_id: Some("dev".into()),
             image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
             refresh: crate::refresh::Settings::off(),
+            hosts: vec!["bbt.home".into()],
         };
         let state = AppState::with_gaps(db_path.to_str().unwrap(), Some(cfg), NO_GAPS).unwrap();
         state
@@ -2649,6 +2655,7 @@ mod tests {
             device_id: Some("dev".into()),
             image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
             refresh: crate::refresh::Settings::off(),
+            hosts: vec!["bbt.home".into()],
         };
         let state = AppState::with_gaps(db_path.to_str().unwrap(), Some(cfg), NO_GAPS).unwrap();
         state
@@ -2766,6 +2773,7 @@ mod tests {
                 device_id: Some("dev".into()),
                 image_cache_mb: config::DEFAULT_IMAGE_CACHE_MB,
                 refresh: crate::refresh::Settings::off(),
+                hosts: vec!["bbt.home".into()],
             };
             let state = AppState::with_gaps(db_path.to_str().unwrap(), Some(cfg), NO_GAPS).unwrap();
             state
@@ -4325,6 +4333,52 @@ mod tests {
         assert_eq!(v["group_count"], 2);
         let (_, v) = call(&app, "POST", "/api/dedup/stop", Some(json!({}))).await;
         assert_eq!(v["stopping"], false);
+    }
+
+    #[tokio::test]
+    async fn answers_only_its_own_page_and_programs_here() {
+        let (app, dir) = app().await;
+        std::fs::create_dir_all(dir.path().join("helper/ask")).unwrap();
+        let send = async |method: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut req = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let req = req.body(Body::from("{}")).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        };
+        let json = ("content-type", "application/json");
+        // A site that moved its name here: not the lists, not the helper, not the page.
+        let moved = ("host", "bad.example:24781");
+        for (method, uri) in [
+            ("GET", "/"),
+            ("GET", "/api/torrents"),
+            ("GET", "/api/catalog"),
+            ("POST", "/api/agent/start"),
+            ("POST", "/api/dedup"),
+        ] {
+            let (st, said) = send(method, uri, &[moved, json]).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert!(said.contains("BBT_HOSTS"), "{said}");
+        }
+        assert!(!dir.path().join("helper/ask/start").exists());
+        // Another site's page that just sends a request.
+        let here = ("host", "127.0.0.1:24781");
+        let other = ("sec-fetch-site", "cross-site");
+        let (st, said) = send("POST", "/api/visit", &[here, other]).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(said.contains("other sites"), "{said}");
+        assert_eq!(send("GET", "/", &[here, other]).await.0, StatusCode::OK);
+        // bbt's own page, and its helper.
+        let own = ("sec-fetch-site", "same-origin");
+        let (st, _) = send("POST", "/api/visit", &[here, own]).await;
+        assert_eq!(st, StatusCode::OK);
+        let helper = [("host", "localhost:24781"), json];
+        let beat = send("POST", "/api/agent/done", &helper).await.0;
+        assert_eq!(beat, StatusCode::UNPROCESSABLE_ENTITY, "heard, and empty");
     }
 
     #[tokio::test]

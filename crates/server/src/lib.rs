@@ -10,6 +10,7 @@ pub mod config;
 pub mod copies;
 pub mod dedup;
 pub mod evaluate;
+pub mod guard;
 pub mod hosts;
 pub mod images;
 pub mod metainfo;

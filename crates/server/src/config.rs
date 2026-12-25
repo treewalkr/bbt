@@ -25,6 +25,8 @@ pub struct Config {
     pub image_cache_mb: u64,
     /// Background refreshing of list counts (see `refresh`).
     pub refresh: crate::refresh::Settings,
+    /// `BBT_HOSTS`: names bbt is opened by besides localhost (see `guard`).
+    pub hosts: Vec<String>,
 }
 
 impl Config {
@@ -43,6 +45,7 @@ impl Config {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(DEFAULT_IMAGE_CACHE_MB),
             refresh: crate::refresh::Settings::from_env(),
+            hosts: crate::guard::names(&std::env::var("BBT_HOSTS").unwrap_or_default()),
         })
     }
 }
