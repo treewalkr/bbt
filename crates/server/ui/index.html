@@ -31,10 +31,10 @@
     <div id="refreshText" class="refresh" hidden></div>
     <div class="syncrow">
       <button id="syncBtn">Sync now</button>
-      <button id="spBtn" aria-label="Sync page" title="Sync page: background work, older uploads, activity"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="16" r="3"/><path d="M18 14.5V16l1 1"/></svg></button>
-      <button id="dkBtn" aria-label="Disks" title="Disks: where your torrents are"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 14h18M16.5 16.6h.5"/></svg></button>
-      <button id="nowBtn" aria-label="What bbt is doing now" aria-expanded="false" aria-controls="now"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></button>
-      <button id="setBtn" aria-label="Settings" title="Settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+      <button id="spBtn" title="Sync page: background work, older uploads, activity"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="16" r="3"/><path d="M18 14.5V16l1 1"/></svg>Sync info</button>
+      <button id="dkBtn" title="Disks: where your torrents are"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 14h18M16.5 16.6h.5"/></svg>Disks</button>
+      <button id="nowBtn" aria-expanded="false" aria-controls="now"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Now</button>
+      <button id="setBtn"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Settings</button>
     </div>
   </div>
 </aside>
@@ -43,7 +43,7 @@
 
 <header class="top">
   <button class="mbtn" id="railBtn" aria-controls="rail" aria-expanded="false">Lists</button>
-  <label class="search"><span class="sr">Search titles</span><input id="q" type="search" placeholder="Search titles or uploaders  ( / )"></label>
+  <label class="search"><span class="sr">Search titles</span><input id="q" type="search" placeholder="Search titles or uploaders (/)"></label>
   <button class="mbtn" id="moreBtn" aria-controls="tools" aria-expanded="false">View</button>
   <div class="tools" id="tools">
   <div class="tg" role="group" aria-label="Filter">
@@ -74,7 +74,7 @@
   <button class="iconbtn toolsbtn" id="toolsBtn" aria-controls="tools" aria-expanded="true" aria-label="Minimize the toolbar"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
 </header>
 
-<main id="main" tabindex="-1" aria-label="Torrents"></main>
+<main id="main" tabindex="0" aria-label="Torrents"></main>
 <div class="band" id="band" hidden></div>
 <div class="sr" id="announce" aria-live="polite"></div>
 
@@ -170,11 +170,12 @@
 
 <dialog id="help">
   <div class="touch-only">
-    <h3>Using bbt by touch</h3>
+    <h3 tabindex="-1" autofocus>Using bbt by touch</h3>
     <div class="gestures">
       <section><h4>Sort the list</h4><ul>
         <li>Tap a torrent to pick it and see its details and screenshots.</li>
         <li>The four buttons at the bottom sort the picked torrent and move to the next one.</li>
+        <li>Press and hold a torrent to select it, then tap others to add them. The four buttons then sort all of them. <b>Clear</b> lets go.</li>
         <li><b>Mark N viewed</b> on a day sorts the whole day. Above 20 it asks you to tap Confirm.</li>
         <li>Made a mistake? Tap <b>Undo</b> in the message at the bottom. Each tap goes one change further back.</li>
       </ul></section>
@@ -201,7 +202,7 @@
     </div>
   </div>
   <div class="kbd-only">
-  <h3>Keyboard</h3>
+  <h3 tabindex="-1" autofocus>Keyboard</h3>
   <p class="kbmsg" id="kbMsg" aria-live="polite">Click a key to change it.</p>
   <div class="keycols">
     <section><h4>Move</h4><div class="keys">
@@ -269,7 +270,7 @@
 </dialog>
 
 <dialog id="settings">
-  <h3>Settings</h3>
+  <h3 tabindex="-1" autofocus>Settings</h3>
   <h4>Sync</h4>
   <div class="set">
     <label for="sOpen">Sync when I open bbt</label><input id="sOpen" type="checkbox">
@@ -305,7 +306,7 @@
 </dialog>
 
 <dialog id="rankReport" class="wide" aria-labelledby="rankTitle">
-  <h3 id="rankTitle">Ranking models</h3>
+  <h3 id="rankTitle" tabindex="-1" autofocus>Ranking models</h3>
   <div class="rr-head">
     <label>Marks from <select id="rankDays"><option value="">all time</option><option value="7">the last 7 days</option><option value="30">the last 30 days</option></select></label>
   </div>
@@ -314,13 +315,13 @@
 </dialog>
 
 <dialog id="syncPage" class="wide sp" aria-labelledby="spTitle">
-  <div class="sp-top"><h3 id="spTitle">Sync</h3><div class="sp-acts" id="spActs"></div></div>
+  <div class="sp-top"><h3 id="spTitle" tabindex="-1" autofocus>Sync</h3><div class="sp-acts" id="spActs"></div></div>
   <div id="spBody"><p class="hint">Loading…</p></div>
   <form method="dialog" class="foot"><button>Done</button></form>
 </dialog>
 
 <dialog id="diskPage" class="wide sp" aria-labelledby="dkTitle">
-  <div class="sp-top"><h3 id="dkTitle">Disks</h3><span class="sp-acts"><span class="hint" id="dkWhen"></span><span id="dkActs"></span></span></div>
+  <div class="sp-top"><h3 id="dkTitle" tabindex="-1" autofocus>Disks</h3><span class="sp-acts"><span class="hint" id="dkWhen"></span><span id="dkActs"></span></span></div>
   <div id="dkBody"><p class="hint">Loading…</p></div>
   <form method="dialog" class="foot"><button>Done</button></form>
 </dialog>

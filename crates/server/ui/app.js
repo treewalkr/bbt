@@ -305,9 +305,10 @@ function ckTag(it) {
   if (c.phase === "told") return `<button type="button" class="tag state ck-wait" style="--state:var(--watch)">Your copy was not used</button>`;
   return c.data ? `<button type="button" class="tag state ck-wait" style="--state:var(--new)">Waiting for your choice</button>` : `<span class="tag state" style="--state:var(--watch)">Checking…</span>`;
 }
+const freeTag = it => `<span class="tag free">${/^\d+%$/.test(it.free) && it.free !== "100%" ? `Free ${esc(it.free)}` : "Free"}</span>`;
 function tags(it) {
   const mark = mixedView() && it.mark ? `<span class="tag state" style="--state:${MARKS[it.mark].c}">${MARKS[it.mark].label}</span>` : "";
-  return `${ratioTags(it)}${catsOn() ? `<span class="tag">${esc(CATS[it.category] ?? `Category ${it.category}`)}</span>` : ""}${it.sticky ? '<span class="tag sticky">Sticky</span>' : ""}${it.free ? `<span class="tag free">${/^\d+%$/.test(it.free) && it.free !== "100%" ? `Free ${esc(it.free)}` : "Free"}</span>` : ""}${it.multiplier ? `<span class="tag free">${esc(it.multiplier)} up</span>` : ""}${mark}${ckTag(it)}${otherTag(it)}${diskTag(it)}${it.rating ? `<span class="stars" title="Your rating: ${it.rating} of 5">★${it.rating}</span>` : ""}<span>${esc(it.uploader ?? "")}</span>`;
+  return `${ratioTags(it)}${catsOn() ? `<span class="tag">${esc(CATS[it.category] ?? `Category ${it.category}`)}</span>` : ""}${it.sticky ? '<span class="tag sticky">Sticky</span>' : ""}${it.free ? freeTag(it) : ""}${it.multiplier ? `<span class="tag free">${esc(it.multiplier)} up</span>` : ""}${mark}${ckTag(it)}${otherTag(it)}${diskTag(it)}${it.rating ? `<span class="stars" title="Your rating: ${it.rating} of 5">★${it.rating}</span>` : ""}<span>${esc(it.uploader ?? "")}</span>`;
 }
 const stateOf = it => it.mark ?? "new";
 const stateAttr = it => ({viewed:"viewed", view_later:"watch", download_later:"get", downloaded:"got", new:"new"})[stateOf(it)];
@@ -346,13 +347,13 @@ const staleCls = it => stale(it) ? " stale" : "";
 const staleTip = it => stale(it) ? ` title="Counts from ${fmtAgo(it.stats_at)}"` : "";
 function rowHTML(it, byDay) {
   const [, key] = stat();
-  return `<div class="row${S.focus === it.id ? " focus" : ""}${S.sel.has(it.id) ? " picked" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option" aria-selected="${S.focus === it.id}">
-  <i class="bar"></i><label class="selbox"><input class="sel" type="checkbox" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
+  return `<div class="row${S.focus === it.id ? " focus" : ""}${S.sel.has(it.id) ? " picked" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option" aria-selected="${S.sel.has(it.id)}"${S.focus === it.id ? ' aria-current="true"' : ""}>
+  <i class="bar"></i><label class="selbox"><input class="sel" type="checkbox" tabindex="-1" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
   ${poster(it)}
   <div class="meta"><div class="title" title="${esc(it.title)}">${esc(clean(it.title))}</div><div class="tags">${tags(it)}</div></div>
   <div class="num">${fmtSize(it.size_bytes)}<small>${it.files} file${it.files === 1 ? "" : "s"}</small></div>
   <div class="num c-stat${key === "seeders" && it.seeders > 200 ? " hot" : ""}${key ? staleCls(it) : ""}"${key ? staleTip(it) : ` title="Score ${it.score == null ? "none" : it.score.toPrecision(3)}"`}>${key ? it[key] : S.view === "ratio" ? swarmHTML(it) : `#${S.pos?.get(it.id) ?? ""}`}</div>
-  <div class="time c-time">${byDay ? fmtTime(it.uploaded_at) : fmtAgo(it.uploaded_at)}</div></div>`;
+  <div class="time c-time">${byDay ? fmtTime(it.uploaded_at) : fmtAgo(it.uploaded_at).replace(" ago", "")}</div></div>`;
 }
 // Upload age in a few characters: hours on the first day, then days.
 function ageShort(t) {
@@ -360,8 +361,8 @@ function ageShort(t) {
   return s < DAY ? `${Math.max(1, Math.floor(s / 3600))}h` : `${Math.floor(s / DAY)}d`;
 }
 function cardHTML(it) {
-  return `<div class="card${S.focus === it.id ? " focus" : ""}${S.sel.has(it.id) ? " picked" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option">
-  ${poster(it)}<i class="flag"></i><label class="selbox"><input class="sel" type="checkbox" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
+  return `<div class="card${S.focus === it.id ? " focus" : ""}${S.sel.has(it.id) ? " picked" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option" aria-selected="${S.sel.has(it.id)}"${S.focus === it.id ? ' aria-current="true"' : ""}>
+  ${poster(it)}<i class="flag"></i>${it.free ? freeTag(it) : ""}<label class="selbox"><input class="sel" type="checkbox" tabindex="-1" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
   <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${S.view === "ratio" ? `${it.leechers} leech · ${it.seeders} seed` : `${it.seeders} seeding`}</span><span title="Uploaded ${fmtWhen(it.uploaded_at)}">${ageShort(it.uploaded_at)}</span></div></div>`;
 }
 let shown = [];
@@ -395,7 +396,7 @@ function gheadHTML(g) {
       <span class="act">${bulkable() && nNew ? bulkButton(g.key, nNew) : ""}</span>`;
 }
 const sectionHTML = (g, items, byDay) => `<section class="group" data-g="${esc(g.key)}"><div class="ghead">${gheadHTML(g)}</div>
-      <div ${S.grid ? 'class="cards" ' : ""}role="listbox">${listHTML(items, byDay)}</div></section>`;
+      <div ${S.grid ? 'class="cards" ' : ""}role="listbox" aria-multiselectable="true" aria-label="${esc(g.label)}">${listHTML(items, byDay)}</div></section>`;
 const colheadHTML = byDay => S.grid ? "" : `<div class="colhead">${colheadCells(byDay)}</div>`;
 function colheadCells(byDay) {
   const total = S.summary?.counts.total ?? 0;
@@ -428,6 +429,11 @@ function rowEl(id) {
   let el = main.querySelector(sel);
   if (!el && pending) { flushRows(); el = main.querySelector(sel); }
   return el;
+}
+// Which row or poster is the current one: the keys and the buttons apply to it.
+function paintFocus(el) {
+  for (const was of main.querySelectorAll("[data-id].focus")) if (was !== el) { was.classList.remove("focus"); was.removeAttribute("aria-current"); }
+  el?.classList.add("focus"); el?.setAttribute("aria-current", "true");
 }
 // The drawn rows of these torrents. Finding one means looking through the page, so for more than
 // a few it is looked through once.
@@ -519,9 +525,8 @@ function patchRows(ids) {
     const fresh = now.querySelector(".poster img");
     if (img && fresh && img.src === fresh.src) fresh.replaceWith(img); // no flash while it reloads
   }
-  for (const el of main.querySelectorAll("[data-id].focus")) { el.classList.remove("focus"); el.setAttribute("aria-selected", "false"); }
   const f = main.querySelector(`[data-id="${S.focus}"]`);
-  if (f) { f.classList.add("focus"); f.setAttribute("aria-selected", "true"); }
+  paintFocus(f);
   for (const sec of main.querySelectorAll(".group")) {
     const g = gs.find(x => x.key === sec.dataset.g);
     if (!g) sec.remove(); else sec.querySelector(".ghead").innerHTML = gheadHTML(g);
@@ -540,7 +545,7 @@ function renderNav() {
   $("#cats").innerHTML = `<div class="cats-head"><h2>Categories</h2><button data-cats="all" ${all ? "disabled" : ""}>All</button><button data-cats="none" ${none ? "disabled" : ""}>None</button></div>` + Object.entries(CATS).map(([k, l]) => `<label><input type="checkbox" data-cat="${k}" ${S.cats.has(+k) ? "checked" : ""}><span>${esc(l)}</span><span class="n">${byCat[k] || ""}</span></label>`).join("");
 }
 // On touch the first row is focused but unseen, so the bins wait for a tap on a torrent.
-const blind = () => touch() && !S.picked;
+const blind = () => touch() && !S.picked && !S.sel.size;
 function pick() { if (!S.picked) { S.picked = true; renderBins(); } }
 function renderBins() {
   const c = S.summary?.counts ?? {};
@@ -551,8 +556,10 @@ function renderTarget() {
   const what = S.sel.size ? `${S.sel.size} selected` : it ? esc(code(it)) : "—";
   t.classList.toggle("rating", !!rateArmed);
   t.innerHTML = rateArmed ? `${S.sel.size ? `Rate ${S.sel.size} selected` : "Rate it"}<b>1–5, or 0 to clear</b>` : blind() && flat.length ? `Applies to<b>Tap a torrent first</b>`
-    : `Applies to<b>${what}</b>`;
+    : `Applies to<b>${what}</b>${S.sel.size ? `<button type="button" class="linkbtn" data-clear>Clear</button>` : ""}`;
   main.classList.toggle("blind", blind());
+  const idle = blind() || !targets().length;
+  for (const b of $("#bins").children) b.disabled = idle;
 }
 const syncFailed = ls => /^error/.test(ls?.stop_reason ?? "");
 function stopText(reason) {
@@ -1373,7 +1380,7 @@ async function undoOne() {
 function selOne(id, on, el) {
   on ? S.sel.add(id) : S.sel.delete(id);
   if (!el) return;
-  el.classList.toggle("picked", on);
+  el.classList.toggle("picked", on); el.setAttribute("aria-selected", on);
   const box = el.querySelector(".sel"); if (box) box.checked = on;
 }
 function selSet(ids, on) { const els = rowEls(ids); for (const id of ids) selOne(id, on, els.get(id)); }
@@ -1480,6 +1487,20 @@ addEventListener("keydown", e => { if (!BX.on) return; e.preventDefault(); e.sto
 main.addEventListener("selectstart", e => { if (BX.press || BX.on) e.preventDefault(); });
 main.addEventListener("dragstart", e => e.preventDefault());
 
+/* By touch: hold a torrent to select it, then a tap adds or takes out, until none is left. */
+const HOLD_MS = 420;
+let holdT = 0, holdAt;
+main.addEventListener("pointerdown", e => {
+  clearTimeout(holdT);
+  const el = e.pointerType !== "mouse" && e.isPrimary && !e.target.closest("button, a, .selbox") && e.target.closest("[data-id]");
+  if (!el) return;
+  holdAt = [e.clientX, e.clientY];
+  holdT = setTimeout(() => { BX.ended = true; navigator.vibrate?.(10); selFlip(+el.dataset.id); }, HOLD_MS); // `ended`: letting go is no tap
+});
+addEventListener("pointermove", e => { if (holdT && holdAt && Math.hypot(e.clientX - holdAt[0], e.clientY - holdAt[1]) > 10) { clearTimeout(holdT); holdT = 0; } });
+for (const ev of ["pointerup", "pointercancel"]) addEventListener(ev, () => { clearTimeout(holdT); holdT = 0; });
+main.addEventListener("contextmenu", e => { if (touch() && e.target.closest("[data-id]")) e.preventDefault(); }); // Android's own menu for a held picture
+
 const targets = () => S.sel.size ? [...S.sel] : S.focus ? [S.focus] : [];
 // Safari doesn't scroll to a row it hasn't drawn yet unless the list was laid out first: reading a size does that.
 function showRow(el) { if (el) { document.body.offsetHeight; el.scrollIntoView({block:"nearest"}); } }
@@ -1501,10 +1522,9 @@ function move(d) {
   const i = flat.findIndex(x => x.id === S.focus);
   const n = flat[Math.max(0, Math.min(flat.length - 1, i + d))];
   if (!n) return;
-  main.querySelector(".focus")?.classList.remove("focus");
   S.focus = n.id;
   const el = rowEl(n.id);
-  el?.classList.add("focus"); showRow(el);
+  paintFocus(el); showRow(el);
   pick(); renderTarget(); announce(n);
   if (S.drawer) openDrawer(n.id, {delay: FOLLOW_MS});
 }
@@ -2224,7 +2244,7 @@ function irRenderStage() {
     // Decided as far as we know, with screenshots still to come: say so, and stay until they have.
     const waiting = !detailsCache.has(id) && !IR.D.get(irAuto(ti)) && !irHasOpen(ti);
     html = `<div class="ir-card${IR.revealed ? " revealed" : ""}${IR.held ? " held" : ""}" id="irCard">${url ? `<img src="${esc(pic(url))}" alt="" draggable="false" referrerpolicy="no-referrer" onerror="this.closest('.ir-card')?.classList.add('noimg')">` : ""}
-      <span class="ir-tag">${poster ? "Poster" : `Screenshot ${i + (posterUrl(it) ? 0 : 1)}`} · ${i + 1}/${s.length}${d === "keep" ? " · kept" : d ? " · skipped" : ""}${err ? " · couldn't get its screenshots" : ""}</span>
+      <span class="ir-tag${err ? " err" : ""}">${poster ? "Poster" : `Screenshot ${i + (posterUrl(it) ? 0 : 1)}`} · ${i + 1}/${s.length}${d === "keep" ? " · kept" : d ? " · skipped" : ""}${err ? " · couldn't get its screenshots" : ""}</span>
       ${err ? '<button type="button" class="ir-retry" data-ir="retry">Try again</button>' : ""}
       <span class="ir-stamp k" aria-hidden="true">KEEP</span><span class="ir-stamp s" aria-hidden="true">SKIP</span></div>
       ${waiting && d ? `<span class="ir-note${busy ? " fetching" : ""}">${busy === "tracker" ? "Fetching screenshots from the tracker…" : busy === "load" ? "Loading screenshots…" : "Waiting for its screenshots…"}</span>` : ""}`;
@@ -2700,14 +2720,15 @@ main.addEventListener("click", e => {
   if (e.target.matches(".selbox")) return; // the label forwards its click to the checkbox
   const id = +r.dataset.id;
   if (e.target.classList.contains("sel")) { selFlip(id); return; }
+  if (touch() && S.sel.size) return selFlip(id);
   // One click focuses the torrent and opens its details.
   if (S.focus !== id) {
-    main.querySelector(".focus")?.classList.remove("focus");
-    S.focus = id; r.classList.add("focus"); renderTarget();
+    S.focus = id; paintFocus(r); renderTarget();
   }
   pick();
   if (S.drawer !== id) openDrawer(id);
 });
+$("#target").addEventListener("click", e => { if (e.target.closest("[data-clear]")) { selClear(); renderTarget(); } });
 $("#bins").addEventListener("click", e => { const b = e.target.closest(".bin"); if (b) setMark(targets(), b.dataset.mark, {advance:true}); });
 $("#drawerIn").addEventListener("change", ckPick);
 $("#drawerIn").addEventListener("click", e => {
@@ -2836,6 +2857,14 @@ $("#vSwipe").onclick = openSwipe;
 $("#vReview").onclick = openReview;
 $("#syncBtn").onclick = doSync;
 $("#helpBtn").onclick = () => $("#help").showModal();
+// The long pages have their way out in sight at the top, and close with a click beside them.
+for (const id of ["help", "settings", "syncPage", "diskPage", "rankReport"]) {
+  const d = $("#" + id); let beside = false;
+  d.insertAdjacentHTML("afterbegin", `<form method="dialog" class="dlg-x"><button aria-label="Close"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></form>`);
+  const out = e => { const r = d.getBoundingClientRect(); return e.target === d && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom); };
+  d.addEventListener("pointerdown", e => { beside = out(e); });
+  d.addEventListener("click", e => { if (beside && out(e)) d.close(); });
+}
 $("#setBtn").onclick = () => $("#settings").showModal();
 
 /* ===== now: what waits and what runs =====
@@ -2918,7 +2947,7 @@ const dayInput = t => new Date((t + ICT) * 1000).toISOString().slice(0, 10);
 const inputDay = v => Math.floor(Date.parse(v + "T00:00:00+07:00") / 1000);
 function spNow(d) {
   const r = d.refresh, lines = [];
-  if (!r.enabled) lines.push("Background refreshing is off (BBT_REFRESH).");
+  if (!r.enabled) lines.push("Background refreshing is off (BBT_REFRESH in .env).");
   else if (r.paused) lines.push(`<span class="warn">Stopped: ${esc(plainError(r.paused.reason))}</span>`);
   else if (r.quiet_until) lines.push(`Quiet hours: background work starts again at ${fmtTime(r.quiet_until)}.`);
   const pass = (p, next, what) => !p ? "" : !p.finished_at
@@ -2929,8 +2958,8 @@ function spNow(d) {
   lines.push(pass(r.pass, r.next_pass_at, "Counts, last 14 days"));
   lines.push(pass(r.pass_old, r.next_pass_old_at, "Counts, older days"));
   const ls = d.sync.last_sync;
-  lines.push(d.sync.running ? "A sync or list read is running." : ls ? `Last sync ${fmtWhen(ls.finished_at)}: ${ls.new_count} new. Background sync every 15 minutes.` : "Not synced yet.");
-  lines.push(`Most seeded read ${d.top_fetched_at ? fmtWhen(d.top_fetched_at) : "never"}.`);
+  lines.push(d.sync.running ? "A sync or list read is running." : ls ? `Last sync ${fmtWhen(ls.finished_at)}: ${ls.new_count} new.${r.enabled ? " Background sync every 15 minutes." : ""}` : "Not synced yet.");
+  lines.push(d.top_fetched_at ? `Most seeded read ${fmtWhen(d.top_fetched_at)}.` : "Most seeded not read yet.");
   return `<section class="sp-card"><h4>Now</h4>${lines.filter(Boolean).map(l => `<p>${l}</p>`).join("")}
     <p class="hint">Today: ${plural(r.requests_today ?? 0, "tracker request")} · background pace up to ${r.per_min} a minute${r.quiet ? ` · quiet ${String(r.quiet.from).padStart(2, "0")}:00–${String(r.quiet.to).padStart(2, "0")}:00` : ""}</p></section>`;
 }
@@ -3044,8 +3073,8 @@ function dkStatus(h) {
 }
 function dkDrives(d) {
   const sum = d.held.reduce((n, h) => n + h.size_bytes, 0), tied = d.held.filter(h => h.torrent_id).length;
-  return `<section class="sp-card"><h4>Drives</h4><div class="rr-wrap"><table class="sp-log"><thead><tr><th>Drive</th><th>Format</th><th class="n">Torrents</th><th class="n">Their size</th><th class="n">Free</th><th>Seen</th></tr></thead><tbody>
-    ${d.volumes.filter(v => v.connected || v.torrents).map(v => `<tr class="${v.connected ? "" : "bad"}"><td title="${esc(v.mount)}">${esc(v.name)}</td><td>${v.fs ? esc(v.fs) + (v.writable === false ? ", read-only" : "") : "—"}</td><td class="n">${v.torrents}</td><td class="n">${fmtBytes(v.bytes)}</td><td class="n">${v.free_bytes != null && v.total_bytes ? `${fmtBytes(v.free_bytes)} of ${fmtBytes(v.total_bytes)}` : "—"}</td><td>${v.connected ? "Connected" : v.seen_at ? `Last connected ${fmtWhen(v.seen_at)}` : "Not connected during a scan yet"}</td></tr>`).join("")}
+  return `<section class="sp-card"><h4>Drives</h4><div class="rr-wrap"><table class="sp-log dk-vols"><thead><tr><th>Drive</th><th>Format</th><th class="n">Torrents</th><th class="n">Their size</th><th class="n">Free</th><th>Seen</th></tr></thead><tbody>
+    ${d.volumes.filter(v => v.connected || v.torrents).map(v => `<tr class="${v.connected ? "" : "bad"}"><td title="${esc(v.mount)}">${esc(v.name)}</td><td>${v.fs ? esc(v.fs) + (v.writable === false ? ", read-only" : "") : "—"}</td><td class="n">${v.torrents}</td><td class="n">${fmtBytes(v.bytes)}</td><td class="n">${v.free_bytes != null && v.total_bytes ? `<span>${fmtBytes(v.free_bytes)}</span> <span>of ${fmtBytes(v.total_bytes)}</span>` : "—"}</td><td>${v.connected ? "Connected" : v.seen_at ? `Last connected ${fmtWhen(v.seen_at)}` : "Not connected during a scan yet"}</td></tr>`).join("")}
     </tbody></table></div>
     <p class="hint">${plural(d.held.length, "torrent")}, ${fmtBytes(sum)} chosen to download; ${tied} tied to a torrent in bbt's lists. Sizes leave out files you deselected. A drive that was not connected keeps what bbt last knew about it.</p></section>`;
 }
@@ -3361,7 +3390,7 @@ function dkRows() {
   const hits = dkHits(), rows = hits.slice(0, DK_SHOW), off = mvOff();
   if (!hits.length) return `<p class="hint">No torrent fits.</p>`;
   const can = rows.filter(h => !mvWhy(h)), all = can.length > 0 && can.every(h => MV.sel.has(h.hash));
-  return `<label class="mv-row head"><input type="checkbox" id="mvAll" ${all ? "checked" : ""} ${off || !can.length ? "disabled" : ""}><span>Select the ${can.length} here that can move</span><span class="sz">Size</span><span class="st">State</span></label>
+  return `<label class="mv-row head"><input type="checkbox" id="mvAll" ${all ? "checked" : ""} ${off || !can.length ? "disabled" : ""}><span>${can.length ? `Select the ${can.length} here that can move` : "None of these can be moved now"}</span><span class="sz">Size</span><span class="st">State</span></label>
     ${rows.map(h => { const v = dkVol(h.volume_id), why = MV.data && !mvRunning() ? mvWhy(h) : null, sel = MV.sel.has(h.hash) && !why, bad = dkStatus(h)[0] !== "found";
       return `<label class="mv-row${why ? " no" : ""}${sel ? " on" : ""}"><input type="checkbox" data-mv-t="${h.hash}" ${sel ? "checked" : ""} ${why || off ? "disabled" : ""}><span class="nm"><span class="dk-name">${esc(h.name)}</span><small title="${esc(h.path ?? "")}">${v ? `<b>${esc(v.name)}</b> ` : ""}<span class="dk-name">${h.path ? esc(mvFolderOf(h)) : "Not placed yet"}</span></small></span><span class="sz">${fmtBytes(h.size_bytes)}</span><span class="st" title="${h.checked_at ? `Looked for ${fmtWhen(h.checked_at)}` : "Never looked for"}">${esc(why ?? (bad ? dkStatus(h)[1] : mvDoing(h)))}</span></label>`; }).join("")}
     <p class="hint">${hits.length > DK_SHOW ? `Showing ${DK_SHOW} of ${hits.length}. Search to narrow it down.` : plural(hits.length, "torrent")}</p>`;
@@ -3713,7 +3742,7 @@ function renderKeys() {
   }
   $("#kbViewerJK").textContent = `${keyOf("next")} ${keyOf("prev")}`;
   $("#kbReset").disabled = Object.entries(KEYS).every(([a, k]) => k === KEY_DEFAULTS[a]);
-  $("#q").placeholder = touch() ? "Search titles or uploaders" : `Search titles or uploaders  ( ${keyOf("search")} )`;
+  $("#q").placeholder = touch() ? "Search titles or uploaders" : `Search titles or uploaders (${keyOf("search")})`;
   $("#nowBtn").title = touch() ? "What bbt is doing now" : `What bbt is doing now (${keyOf("now")})`;
   $("#helpBtn").title = touch() ? "How to use bbt by touch" : `Keyboard shortcuts (${keyOf("help")})`;
   $("#helpBtn").textContent = touch() ? "Help" : "?";

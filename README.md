@@ -35,7 +35,7 @@ Open bbt in Safari (iPhone) or Chrome (Android) and choose **Add to Home Screen*
 
 `j`/`k` move, `1`–`4` sort, `0` back to New, `Shift 1` mark the day's new torrents viewed (press twice above 20),
 `Enter` or `l` (or a second click) details, `u` undo (again and again, up to 50 changes back), `/` search, `?` all shortcuts.
-Drag over the list or the posters to select every torrent the box touches, and the keys and buttons then apply to all of them: `Shift` adds to the selection, `⌘` or `Ctrl` adds or takes out, `Esc` clears it. By touch, use the checkboxes.
+Drag over the list or the posters to select every torrent the box touches, and the keys and buttons then apply to all of them: `Shift` adds to the selection, `⌘` or `Ctrl` adds or takes out, `Esc` clears it. By touch, press and hold a torrent to select it, then tap others.
 To change a key, press `?` and click it; Reset to defaults puts them all back.
 
 `s` (or **Swipe** in the toolbar) shows new torrents one card at a time: `←` or swipe left passes (Viewed),
