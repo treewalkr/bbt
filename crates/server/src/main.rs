@@ -5,7 +5,7 @@ use bbt_server::store::Store;
 use bbt_server::sync::{HARD_MAX_PAGES, Outcome};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n  bbt-server evaluate [--days N]   (compare ranking models against your marks)\n  bbt-server scan [--dry-run] [--server URL] [--client-dir DIR]\n  bbt-server agent [--server URL] [--client-dir DIR]\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.\n    scan reads Transmission's records and the disks on this machine and tells bbt\n    (default http://localhost:24781) where each torrent is. --dry-run only prints.\n    agent scans, then stays: when you choose \"Use my copy\" for a download, it puts the\n    file you already have in place for Transmission, without a second copy on disk.\n    It also moves torrents to another drive, and frees the room of files held twice, when\n    you ask for that on the Disks page.";
+const USAGE: &str = "usage:\n  bbt-server sync [--max-pages N]   (N is 1 to 12, default 12)\n  bbt-server serve [--port N] [--host IP]\n  bbt-server evaluate [--days N]   (compare ranking models against your marks)\n  bbt-server scan [--dry-run] [--server URL] [--client-dir DIR]\n  bbt-server agent [--server URL] [--client-dir DIR]\n  bbt-server agent --install [--server URL] [--client-dir DIR] [--data DIR]\n  bbt-server agent --uninstall [--data DIR]\n    default port 24781; default host is loopback only (127.0.0.1 and ::1).\n    --host 0.0.0.0 listens on every address: only inside a container.\n    scan reads Transmission's records and the disks on this machine and tells bbt\n    (default http://localhost:24781) where each torrent is. --dry-run only prints.\n    agent scans, then stays: when you choose \"Use my copy\" for a download, it puts the\n    file you already have in place for Transmission, without a second copy on disk.\n    It also moves torrents to another drive, and frees the room of files held twice, when\n    you ask for that on the Disks page.\n    agent --install lets bbt's pages start the agent with a button, on a Mac. It starts\n    nothing itself. --data names the folder bbt's database is in; --uninstall takes it back.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -67,13 +67,31 @@ async fn agent_cmd(args: &[String]) -> Result<()> {
         server: bbt_server::scan::DEFAULT_SERVER.into(),
         client_dir: Default::default(),
     };
+    let (mut install, mut uninstall, mut data) = (false, false, None);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {
+            "--install" => install = true,
+            "--uninstall" => uninstall = true,
+            "--data" => data = Some(std::path::PathBuf::from(rest.next().context(USAGE)?)),
             "--server" => opts.server = rest.next().context(USAGE)?.clone(),
             "--client-dir" => opts.client_dir = rest.next().context(USAGE)?.into(),
             _ => bail!(USAGE),
         }
+    }
+    match (install, uninstall, &data) {
+        (true, false, _) => {
+            let named = !opts.client_dir.as_os_str().is_empty();
+            let setup = bbt_server::starter::Setup {
+                server: opts.server,
+                client_dir: named.then_some(opts.client_dir),
+                data,
+            };
+            return bbt_server::starter::install(&setup).await;
+        }
+        (false, true, _) => return bbt_server::starter::uninstall(data.as_deref()),
+        (false, false, None) => {}
+        _ => bail!(USAGE),
     }
     if opts.client_dir.as_os_str().is_empty() {
         opts.client_dir = bbt_server::scan::default_client_dir()

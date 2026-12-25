@@ -22,6 +22,7 @@ pub mod rank;
 pub mod refresh;
 pub mod relocate;
 pub mod scan;
+pub mod starter;
 pub mod store;
 pub mod sync;
 pub mod top;

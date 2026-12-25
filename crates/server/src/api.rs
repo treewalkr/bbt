@@ -13,6 +13,7 @@ use crate::perf::{self, Perf};
 use crate::queries::{Filter, Mark, Sort, TorrentRow, View};
 use crate::queue::{DownloadRun, Gaps, Kind, Queue};
 use crate::refresh;
+use crate::starter::{self, Starter};
 use crate::store::Store;
 use crate::sync::{self, HARD_MAX_PAGES, Outcome};
 use crate::top;
@@ -53,6 +54,8 @@ pub struct AppState {
     pub(crate) transmission: Option<Transmission>,
     /// Work waiting for `bbt-server agent`, which can reach the disks.
     pub(crate) agent: agent::Board,
+    /// Asks the Mac to start `bbt-server agent`, where that was set up.
+    pub(crate) starter: Starter,
     /// Freeing the room of files held twice: the run in hand, or the last one.
     pub(crate) dedup: dedup::Runs,
     /// Moving torrents: the run in hand, or the last one.
@@ -110,6 +113,7 @@ impl AppState {
             torrents_dir,
             transmission,
             agent: agent::Board::default(),
+            starter: Starter::beside(db_path),
             dedup: dedup::Runs::default(),
             moves: moves::Runs::default(),
             db_path: db_path.into(),
@@ -159,6 +163,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/activity", get(activity))
         .route("/api/perf", get(perf_summary).post(perf_report))
         .route("/api/now", get(now_summary))
+        .route("/api/agent", get(agent_state))
+        .route("/api/agent/start", post(agent_start))
         .route("/api/agent/next", post(agent_next))
         .route("/api/agent/done", post(agent_done))
         .route("/api/agent/beat", post(agent_beat))
@@ -1232,7 +1238,7 @@ async fn check(
     v["kept"] = json!(kept);
     v["transmission"] = client;
     // Without the helper a copy can't be put in place for the client.
-    v["agent"] = json!({ "on": s.agent.on() });
+    v["agent"] = s.helper();
     Ok(Json(v))
 }
 
@@ -1540,10 +1546,68 @@ async fn agent_beat(State(s): State<Arc<AppState>>, Json(beat): Json<agent::Beat
     Json(json!({ "heard": heard, "stop": s.agent.stops(beat.id) }))
 }
 
-const HELPER_AWAY: &str = "bbt's helper isn't running. Start it on the Mac that has Transmission \
-                           (bbt-server agent).";
+const HELPER_AWAY: &str = "bbt's helper isn't running. Start it on the Disks page, or on the Mac \
+                           that has Transmission (bbt-server agent).";
+const NOT_SET_UP: &str = "bbt can't start its helper yet. Once, on the Mac that has Transmission, \
+                          run bbt-server agent --install.";
+const NOT_PICKED_UP: &str = "bbt asked the Mac to start its helper, and the Mac didn't. Check that \
+                             you are logged in there. If you are, set it up again with \
+                             bbt-server agent --install.";
 /// How long a look at the disks may take.
 const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+impl AppState {
+    /// What the pages need to know of the helper: whether it is there, and if not,
+    /// whether a button can start it, or already has.
+    fn helper(&self) -> Value {
+        let on = self.agent.on();
+        json!({
+            "on": on,
+            "can_start": self.starter.ready(),
+            "starting": !on && self.starter.starting(),
+        })
+    }
+}
+
+/// How the helper is, and what it said last if it is not there.
+async fn agent_state(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let mut v = s.helper();
+    if v["on"] == false && v["starting"] == false {
+        v["said"] = json!(s.starter.last_words());
+    }
+    Json(v)
+}
+
+/// Ask the Mac to start the helper, and wait until it has taken that up. The helper
+/// itself is there later, once it is built and has looked at the disks.
+async fn agent_start(
+    State(s): State<Arc<AppState>>,
+    Json(AgentAsk {}): Json<AgentAsk>,
+) -> ApiResult<Value> {
+    if !s.agent.on() && !s.starter.starting() {
+        if !s.starter.ready() {
+            return Err(ApiError(StatusCode::CONFLICT, NOT_SET_UP.into()));
+        }
+        s.starter.ask().map_err(|e| anyhow::anyhow!(e))?;
+    }
+    // On its own, so a page that is closed meanwhile leaves no request behind.
+    let waiting = s.clone();
+    let taken = tokio::spawn(async move {
+        let until = std::time::Instant::now() + starter::PICK_UP;
+        while waiting.starter.asked() {
+            if std::time::Instant::now() >= until {
+                waiting.starter.withdraw();
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        true
+    });
+    if !taken.await.unwrap_or(false) {
+        return Err(ApiError(StatusCode::GATEWAY_TIMEOUT, NOT_PICKED_UP.into()));
+    }
+    Ok(agent_state(State(s)).await)
+}
 
 /// Have the helper look at the disks again, and wait for what it found.
 async fn agent_scan(
@@ -1609,7 +1673,7 @@ async fn dedup_page(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     let (groups, client, mut v) = held_twice(&s).await?;
     v["groups"] = serde_json::to_value(groups).map_err(|e| anyhow::anyhow!(e))?;
     v["transmission"] = client;
-    v["agent"] = json!({ "on": s.agent.on() });
+    v["agent"] = s.helper();
     v["run"] = serde_json::to_value(s.dedup.status()).map_err(|e| anyhow::anyhow!(e))?;
     Ok(Json(v))
 }
@@ -1694,7 +1758,7 @@ async fn movable(
 /// one is going it is asked for every second, and leaves the torrents out.
 async fn moves_page(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     let mut v = json!({
-        "agent": { "on": s.agent.on() },
+        "agent": s.helper(),
         "transmission": { "on": s.transmission.is_some() },
         "run": s.moves.status(),
     });
@@ -3190,7 +3254,7 @@ mod tests {
         let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
         assert_eq!(v["files"][0]["copy"]["usable"], true, "{v}");
         assert_eq!(v["files"][0]["copy"]["idx"], 0);
-        assert_eq!(v["agent"], json!({ "on": false }));
+        assert_eq!(v["agent"]["on"], false);
         let (st, v) = send(json!({ "hash": hash, "reuse": [0] })).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         assert!(v["error"].as_str().unwrap().contains("bbt-server agent"));
@@ -3199,7 +3263,7 @@ mod tests {
         let jobs = helper(&app, None);
         until("the helper asks for work", async || state.agent.on()).await;
         let (_, v) = call(&app, "POST", "/api/torrents/1/check", Some(json!({}))).await;
-        assert_eq!(v["agent"], json!({ "on": true }));
+        assert_eq!(v["agent"]["on"], true);
         // What can't be asked for: a file with no copy, padding, both ways at once.
         for (body, status) in [
             (json!({ "reuse": [2] }), StatusCode::CONFLICT),
@@ -3633,7 +3697,7 @@ mod tests {
         let (st, v) = call(&app, "GET", "/api/dedup", None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!((&v["group_count"], &v["run"]), (&json!(3), &Value::Null));
-        assert_eq!(v["agent"], json!({ "on": false }));
+        assert_eq!(v["agent"]["on"], false);
         assert_eq!(v["transmission"], json!({ "on": true }));
         let group = |v: &Value, name: &str| {
             let groups = v["groups"].as_array().unwrap();
@@ -4261,6 +4325,61 @@ mod tests {
         assert_eq!(v["group_count"], 2);
         let (_, v) = call(&app, "POST", "/api/dedup/stop", Some(json!({}))).await;
         assert_eq!(v["stopping"], false);
+    }
+
+    #[tokio::test]
+    async fn starts_the_helper_where_that_was_set_up() {
+        let (app, dir) = app().await;
+        let start = || call(&app, "POST", "/api/agent/start", Some(json!({})));
+        let state = async || call(&app, "GET", "/api/agent", None).await.1;
+        assert_eq!(state().await["can_start"], false);
+        let (st, v) = start().await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("agent --install"));
+
+        // The Mac takes the request up, and the helper is on its way.
+        let (ask, running) = (
+            dir.path().join("helper/ask/start"),
+            dir.path().join("helper/running"),
+        );
+        std::fs::create_dir_all(ask.parent().unwrap()).unwrap();
+        assert_eq!(state().await["can_start"], true);
+        let mac = tokio::spawn({
+            let (ask, running) = (ask.clone(), running.clone());
+            async move {
+                while !ask.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                std::fs::write(&running, "").unwrap();
+                std::fs::remove_file(&ask).unwrap();
+            }
+        });
+        let (st, v) = start().await;
+        mac.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            v,
+            json!({ "on": false, "can_start": true, "starting": true })
+        );
+        // Asked for again while it is on its way, it is not started twice.
+        assert_eq!(start().await.0, StatusCode::OK);
+        assert!(!ask.exists());
+
+        // It stops before it takes any work: bbt passes on what it said.
+        std::fs::write(dir.path().join("helper/helper.log"), "Error: no records\n").unwrap();
+        std::fs::remove_file(&running).unwrap();
+        let v = state().await;
+        assert_eq!(v["starting"], false);
+        assert_eq!(v["said"], "Error: no records");
+
+        // Once it asks for work it is there, and nothing more is asked of the Mac.
+        helper_saying(&app, |_| json!({ "kind": "ok" }));
+        until("the helper asks for work", async || {
+            state().await["on"] == true
+        })
+        .await;
+        assert_eq!(start().await.1["on"], true);
+        assert!(!ask.exists());
     }
 
     #[tokio::test]

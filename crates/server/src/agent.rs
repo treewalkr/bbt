@@ -150,8 +150,9 @@ pub struct Beat {
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum Missed {
     #[error(
-        "bbt's helper isn't running, so your copy can't be put in place. Start it on the Mac \
-         that has Transmission (bbt-server agent), or choose Skip or Download."
+        "bbt's helper isn't running, so your copy can't be put in place. Start it on the \
+         Disks page or on the Mac that has Transmission (bbt-server agent), or choose Skip \
+         or Download."
     )]
     Away,
     #[error("bbt's helper took the work and never said how it went")]
