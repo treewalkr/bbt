@@ -146,7 +146,7 @@ main.has-colhead .ghead{top:27px}
    like the list's would leave holes. Their height is the poster's, two lines of title, one of tags. */
 .card{position:relative;border-radius:var(--r-m);padding:6px;background:transparent;border:1px solid transparent;
   content-visibility:auto;contain-intrinsic-height:auto calc((var(--card,190px) - 14px)*1.4 + 64px)}
-.card.picked{background:color-mix(in srgb,var(--new) 22%,transparent);border-color:var(--new)}
+.card.picked{background:color-mix(in srgb,var(--new) 22%,transparent)}
 .row.picked{background:color-mix(in srgb,var(--new) 14%,transparent)}
 main .row.picked:not(.focus) .bar,main:not(.mixed) .row.picked:not(.focus) .bar{background:var(--new)}
 /* The box that dragging over the list opens. */
