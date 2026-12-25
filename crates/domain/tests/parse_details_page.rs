@@ -41,7 +41,7 @@ fn no_counts_when_a_row_is_missing_or_odd() {
 #[test]
 fn screenshot_row_keeps_every_link_once() {
     let d = parse_details_page(
-        "<table><tr><td class=rowhead>Hashinfo</td><td><a href='https://x.test/no'>x</a></td></tr>\
+        "<table><tr><td class=rowhead>Other links</td><td><a href='https://x.test/no'>x</a></td></tr>\
          <tr><td class=rowhead>ScreenShot</td><td><a href='https://host.test/a'>a</a> \
          <a href='https://other.test/b'>b</a><a href='https://host.test/a'>a</a><a href='pic/x.gif'>x</a></td></tr></table>",
     );
@@ -55,7 +55,7 @@ fn screenshot_row_keeps_every_link_once() {
 fn description_text_links_count_but_thumbnail_links_do_not() {
     let d = parse_details_page(
         "<table><tr><td class=rowhead>ScreenShot</td><td><a href='https://host.test/a'>a</a></td></tr>\
-         <tr><td>Description</td><td><div class=\"bb-descr\"><a href=\"https://host.test/b\">https://host.test/b</a>\
+         <tr><td>Description</td><td><div class=\"post-descr\"><a href=\"https://host.test/b\">https://host.test/b</a>\
          <a href='https://host.test/c'><img src='https://i.test/c.th.jpg'></a>\
          <a href='https://host.test/a'>again</a></div></td></tr></table>",
     );
