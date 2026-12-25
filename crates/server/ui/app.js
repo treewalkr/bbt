@@ -346,7 +346,7 @@ const staleCls = it => stale(it) ? " stale" : "";
 const staleTip = it => stale(it) ? ` title="Counts from ${fmtAgo(it.stats_at)}"` : "";
 function rowHTML(it, byDay) {
   const [, key] = stat();
-  return `<div class="row${S.focus === it.id ? " focus" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option" aria-selected="${S.focus === it.id}">
+  return `<div class="row${S.focus === it.id ? " focus" : ""}${S.sel.has(it.id) ? " picked" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option" aria-selected="${S.focus === it.id}">
   <i class="bar"></i><label class="selbox"><input class="sel" type="checkbox" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
   ${poster(it)}
   <div class="meta"><div class="title" title="${esc(it.title)}">${esc(clean(it.title))}</div><div class="tags">${tags(it)}</div></div>
@@ -360,7 +360,7 @@ function ageShort(t) {
   return s < DAY ? `${Math.max(1, Math.floor(s / 3600))}h` : `${Math.floor(s / DAY)}d`;
 }
 function cardHTML(it) {
-  return `<div class="card${S.focus === it.id ? " focus" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option">
+  return `<div class="card${S.focus === it.id ? " focus" : ""}${S.sel.has(it.id) ? " picked" : ""}" data-id="${it.id}" data-state="${stateAttr(it)}" role="option">
   ${poster(it)}<i class="flag"></i><label class="selbox"><input class="sel" type="checkbox" aria-label="Select ${esc(clean(it.title))}" ${S.sel.has(it.id) ? "checked" : ""}></label>
   <div class="title">${esc(clean(it.title))}</div><div class="tags">${it.rating ? `<span class="stars">★${it.rating}</span>` : ""}<span>${fmtSize(it.size_bytes)}</span><span class="${staleCls(it).trim()}"${staleTip(it)}>${S.view === "ratio" ? `${it.leechers} leech · ${it.seeders} seed` : `${it.seeders} seeding`}</span><span title="Uploaded ${fmtWhen(it.uploaded_at)}">${ageShort(it.uploaded_at)}</span></div></div>`;
 }
@@ -493,7 +493,7 @@ function render() {
       if (now.length) html += sectionHTML(g, now, byDay);
       for (const it of g.items.slice(now.length)) rest.push({key: g.key, it});
     }
-    setHTML(main, html);
+    setHTML(main, html); sizeCards();
     if (rest.length) { pending = {items: rest, byDay}; fillT = setTimeout(() => fillRows(FILL_ROWS), 0); }
   }
   if (!pending) renderFooter();
@@ -1322,7 +1322,7 @@ async function setMark(ids, mark, {advance = false} = {}) {
     const rest = flat.slice(idx + 1).find(i => !set.has(i.id)) || flat.slice(0, Math.max(idx, 0)).reverse().find(i => !set.has(i.id));
     S.focus = leaving ? rest?.id ?? null : (flat[idx + 1]?.id ?? S.focus);
   }
-  S.sel.clear();
+  selClear();
   // The rows leave while bbt saves the mark, not after it has: the key answers at once.
   const nodes = leaving && ids.length < 60 && !reduced() ? [...rowEls(ids).values()] : [];
   nodes.forEach(n => n.classList.add("leaving"));
@@ -1368,10 +1368,129 @@ async function undoOne() {
   const left = S.undos.length;
   toast(left ? `Change undone. ${plural(left, "more change")} to undo` : "Change undone. Nothing left to undo", left > 0);
 }
+/* ===== selecting: the checkboxes, the select key, and dragging a box ===== */
+// Select one or let go of it, and show that on its row or poster.
+function selOne(id, on, el) {
+  on ? S.sel.add(id) : S.sel.delete(id);
+  if (!el) return;
+  el.classList.toggle("picked", on);
+  const box = el.querySelector(".sel"); if (box) box.checked = on;
+}
+function selSet(ids, on) { const els = rowEls(ids); for (const id of ids) selOne(id, on, els.get(id)); }
+function selFlip(id) { selSet([id], !S.sel.has(id)); renderTarget(); }
+function selClear() { if (S.sel.size) selSet([...S.sel], false); }
+
+/* Press the mouse on the list and drag: a box opens, and every torrent it touches is selected.
+   Shift adds to what is selected, Cmd or Ctrl turns each one over, Esc puts all back as it was.
+   The corner where it began is a place in the list, not on the screen, so it stays there while
+   the list scrolls. A finger scrolls the list as ever: there the checkboxes select. */
+const BX = {on: false, press: null, ended: false};
+const BX_START = 5, BX_EDGE = 56; // px to move before it is a drag; px from the edge where the list scrolls
+// The rows or posters that lie in this part of the screen, by id, in list order. Nothing is
+// measured but the ones at its edges: it is asked for on every frame, over thousands.
+function boxed(l, t, r, b) {
+  const out = new Map(), rect = el => el.getBoundingClientRect();
+  // Of things that lie below each other, `step` side by side: the first for which `past` holds.
+  const first = (els, step, past) => {
+    let lo = 0, hi = Math.ceil(els.length / step);
+    while (lo < hi) { const m = (lo + hi) >> 1; past(rect(els[m * step])) ? hi = m : lo = m + 1; }
+    return lo;
+  };
+  const take = (els, cols, c0, c1) => {
+    const end = first(els, cols, x => x.top >= b);
+    for (let i = first(els, cols, x => x.bottom > t); i < end; i++)
+      for (let c = c0; c <= c1; c++) { const el = els[i * cols + c]; if (el) out.set(+el.dataset.id, el); }
+  };
+  document.body.offsetHeight; // measuring a list that isn't laid out yet is slow in Safari
+  for (const list of main.querySelectorAll(".group [role=listbox]")) {
+    const at = rect(list), els = list.children;
+    if (at.bottom <= t || !els.length) continue;
+    if (at.top >= b) break;
+    if (!S.grid) { for (const block of els) { const k = rect(block); if (k.bottom > t && k.top < b) take(block.children, 1, 0, 0); } continue; }
+    const top = rect(els[0]).top;
+    let cols = 1; while (cols < els.length && rect(els[cols]).top === top) cols++;
+    let c0 = -1, c1 = -1;
+    for (let c = 0; c < cols; c++) { const k = rect(els[c]); if (k.right > l && k.left < r) { if (c0 < 0) c0 = c; c1 = c; } }
+    if (c0 >= 0) take(els, cols, c0, c1);
+  }
+  return out;
+}
+function bxDraw() {
+  const m = main.getBoundingClientRect(), y0 = BX.y - main.scrollTop;
+  const l = Math.min(BX.x, BX.px), r = Math.max(BX.x, BX.px), t = Math.min(y0, BX.py), b = Math.max(y0, BX.py);
+  const now = boxed(l, t, r, b), was = BX.now, n = S.sel.size;
+  for (const [id, el] of now) if (!was.has(id)) selOne(id, BX.how !== "flip" || !BX.before.has(id), el);
+  // Out of the box again: as it was before. A list drawn anew meanwhile has other rows.
+  for (const [id, el] of was) if (!now.has(id)) selOne(id, BX.how !== "only" && BX.before.has(id), el.isConnected ? el : main.querySelector(`[data-id="${id}"]`));
+  BX.now = now;
+  if (S.sel.size !== n) renderTarget();
+  // The box is drawn no further than the list.
+  const s = $("#band").style, x = Math.max(l, m.left), y = Math.max(t, m.top);
+  s.transform = `translate(${x}px, ${y}px)`; s.width = `${Math.max(0, Math.min(r, m.right) - x)}px`; s.height = `${Math.max(0, Math.min(b, m.bottom) - y)}px`;
+}
+// Once a frame while dragging: near the top or bottom edge the list scrolls, faster further out.
+function bxFrame(at) {
+  if (!BX.on) return;
+  const m = main.getBoundingClientRect(), ms = Math.min(50, at - (BX.at || at)); BX.at = at;
+  const over = BX.py < m.top + BX_EDGE ? BX.py - m.top - BX_EDGE : BX.py > m.bottom - BX_EDGE ? BX.py - m.bottom + BX_EDGE : 0;
+  if (over) main.scrollTop += Math.sign(over) * Math.min(4000, 150 + Math.abs(over) * 18) * ms / 1000;
+  if (BX.moved || main.scrollTop !== BX.top) { BX.moved = false; BX.top = main.scrollTop; bxDraw(); }
+  requestAnimationFrame(bxFrame);
+}
+function bxStart() {
+  const {x, y, how, pointer} = BX.press;
+  if (how === "only") selClear();
+  Object.assign(BX, {on: true, press: null, how, before: BX.press.before, x, y, now: new Map(), at: 0, top: -1, moved: true});
+  try { main.setPointerCapture(pointer); } catch { /* let go already */ }
+  getSelection()?.removeAllRanges();
+  $("#band").hidden = false;
+  requestAnimationFrame(bxFrame);
+}
+function bxEnd(keep) {
+  BX.press = null;
+  if (!BX.on) return;
+  if (keep && BX.moved) bxDraw(); // where the mouse was let go
+  BX.on = false;
+  if (!keep) { selClear(); selSet([...BX.before], true); }
+  $("#band").hidden = true;
+  BX.ended = true; setTimeout(() => { BX.ended = false; }, 0); // the click that comes with letting go
+  if (keep && S.sel.size) pick();
+  renderTarget();
+  $("#announce").textContent = S.sel.size ? `${plural(S.sel.size, "torrent")} selected.` : "Nothing selected.";
+}
+main.addEventListener("pointerdown", e => {
+  if (e.pointerType !== "mouse" || e.button || BX.on || e.target.closest("button, a, select, input:not(.sel)")) return;
+  const m = main.getBoundingClientRect();
+  if (main.scrollHeight > main.clientHeight && e.clientX > m.right - 14) return; // the scroll bar
+  BX.press = {x: e.clientX, y: e.clientY + main.scrollTop, sy: e.clientY, how: e.metaKey || e.ctrlKey ? "flip" : e.shiftKey ? "add" : "only", before: new Set(S.sel), pointer: e.pointerId};
+});
+addEventListener("pointermove", e => {
+  if (!BX.on && !BX.press) return;
+  if (!(e.buttons & 1)) return bxEnd(true); // let go where bbt couldn't see it
+  BX.px = e.clientX; BX.py = e.clientY; BX.moved = true;
+  if (BX.press && Math.hypot(e.clientX - BX.press.x, e.clientY - BX.press.sy) > BX_START) bxStart();
+});
+addEventListener("pointerup", () => bxEnd(true));
+for (const ev of ["pointercancel", "blur", "contextmenu"]) addEventListener(ev, () => bxEnd(ev === "blur"));
+addEventListener("pointerdown", () => { BX.ended = false; }, true); // a new press is a click of its own
+addEventListener("click", e => { if (BX.ended) { e.preventDefault(); e.stopPropagation(); } }, true);
+addEventListener("keydown", e => { if (!BX.on) return; e.preventDefault(); e.stopPropagation(); if (e.key === "Escape") bxEnd(false); }, true);
+// The drag selects torrents, not words, and carries no poster off. Not with user-select: none,
+// as Safari then looks through the whole list for words it may select each time the mouse moves.
+main.addEventListener("selectstart", e => { if (BX.press || BX.on) e.preventDefault(); });
+main.addEventListener("dragstart", e => e.preventDefault());
+
 const targets = () => S.sel.size ? [...S.sel] : S.focus ? [S.focus] : [];
 // Safari doesn't scroll to a row it hasn't drawn yet unless the list was laid out first: reading a size does that.
 function showRow(el) { if (el) { document.body.offsetHeight; el.scrollIntoView({block:"nearest"}); } }
 function scrollFocus() { if (S.focus) showRow(rowEl(S.focus)); }
+// How wide a poster is now: with it the browser knows how tall the ones off screen are (.card).
+function sizeCards() {
+  const cards = S.grid && main.querySelector(".cards"); if (!cards) return;
+  const w = parseFloat(getComputedStyle(cards).gridTemplateColumns) + "px"; // the first column
+  if (parseFloat(w) && main.style.getPropertyValue("--card") !== w) main.style.setProperty("--card", w);
+}
+new ResizeObserver(sizeCards).observe(main);
 function gridCols() {
   const cards = [...main.querySelectorAll(".card")];
   if (!cards.length) return 1;
@@ -2462,7 +2581,7 @@ async function setRating(ids, stars) {
   catch (e) { return toast(`Couldn't save rating. ${e.message}`, false); }
   pushUndo({kind: "rating", previous: res.previous});
   S.items.forEach(i => { if (ids.includes(i.id)) i.rating = stars; });
-  S.sel.clear();
+  selClear();
   if (S.sort === "rating") await load(); else patchRows(ids);
   const what = ids.length === 1 ? "" : ` ${ids.length} torrents`;
   toast(stars ? `Rated${what} ${stars} star${stars === 1 ? "" : "s"}` : `Rating cleared${what ? " on" + what : ""}`);
@@ -2513,7 +2632,7 @@ async function loadKeepingPlace() {
   await load();
   // Rows off screen are laid out at an estimated height (content-visibility), and those
   // near the screen take their real height a frame or two later: line up again each frame.
-  const put = () => { const now = id && rowEl(id); document.body.offsetHeight; const d = now ? now.getBoundingClientRect().top - was : 0; if (d) main.scrollTop += d; return d; };
+  const put = () => { const now = id && rowEl(id); document.body.offsetHeight; const d = now ? now.getBoundingClientRect().top - was : 0; if (d) { main.scrollTop += d; if (BX.on) BX.y += d; } return d; };
   put();
   for (let i = 0; i < 4; i++) { await new Promise(r => requestAnimationFrame(r)); if (!put() && i) break; }
 }
@@ -2580,7 +2699,7 @@ main.addEventListener("click", e => {
   const r = e.target.closest("[data-id]"); if (!r) return;
   if (e.target.matches(".selbox")) return; // the label forwards its click to the checkbox
   const id = +r.dataset.id;
-  if (e.target.classList.contains("sel")) { S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id); renderTarget(); return; }
+  if (e.target.classList.contains("sel")) { selFlip(id); return; }
   // One click focuses the torrent and opens its details.
   if (S.focus !== id) {
     main.querySelector(".focus")?.classList.remove("focus");
@@ -3554,9 +3673,9 @@ document.addEventListener("keydown", e => {
   else if (hit("bulk", e)) bulkViewed(groupOf(S.focus));
   else if (Object.keys(MARKS).some(m => hit(m, e))) setMark(targets(), Object.keys(MARKS).find(m => hit(m, e)), {advance:true});
   else if (hit("unmark", e)) setMark(targets(), null);
-  else if (hit("select", e) && S.focus) { const id = S.focus; S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id); const c = main.querySelector(`[data-id="${id}"] .sel`); if (c) c.checked = S.sel.has(id); renderTarget(); }
+  else if (hit("select", e) && S.focus) selFlip(S.focus);
   else if ((k === "Enter" || hit("open", e)) && S.focus) openDrawer(S.focus, {focus: true});
-  else if (k === "Escape") { disarmBulk(); setRail(false); closeDrawer(); if (S.sel.size) { S.sel.clear(); render(); } }
+  else if (k === "Escape") { disarmBulk(); setRail(false); closeDrawer(); if (S.sel.size) { selClear(); renderTarget(); } }
   else if (hit("site", e) && S.focus) { const it = S.items.find(i => i.id === S.focus); if (it && siteUrl(it)) window.open(siteUrl(it), "_blank", "noreferrer"); }
   else if (hit("undo", e)) undo();
   else if (hit("blur", e)) setBlur(!document.body.classList.contains("blur"));

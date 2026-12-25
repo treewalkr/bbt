@@ -142,10 +142,19 @@ main.has-colhead .ghead{top:27px}
 
 /* grid mode */
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:16px;padding:4px 20px 20px}
-.card{position:relative;border-radius:var(--r-m);padding:6px;background:transparent;border:1px solid transparent}
+/* Posters off screen are skipped, one by one: the ones after a marked poster move up, so blocks
+   like the list's would leave holes. Their height is the poster's, two lines of title, one of tags. */
+.card{position:relative;border-radius:var(--r-m);padding:6px;background:transparent;border:1px solid transparent;
+  content-visibility:auto;contain-intrinsic-height:auto calc((var(--card,190px) - 14px)*1.4 + 64px)}
+.card.picked{background:color-mix(in srgb,var(--new) 22%,transparent);border-color:var(--new)}
+.row.picked{background:color-mix(in srgb,var(--new) 14%,transparent)}
+main .row.picked:not(.focus) .bar,main:not(.mixed) .row.picked:not(.focus) .bar{background:var(--new)}
+/* The box that dragging over the list opens. */
+.band{position:fixed;top:0;left:0;z-index:4;pointer-events:none;border:1px solid var(--new);background:color-mix(in srgb,var(--new) 14%,transparent);border-radius:2px}
 .card.focus{border-color:var(--focus);background:var(--raise)}
+.card.picked.focus{background:color-mix(in srgb,var(--new) 22%,var(--raise))}
 .card .poster{width:100%;height:auto;aspect-ratio:5/7;border-radius:var(--r-s);font-size:13px;padding:8px}
-.card .title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:13px;margin-top:6px}
+.card .title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:13px;margin-top:6px;min-height:2lh}
 .card .tags{margin-top:3px;flex-wrap:wrap;row-gap:0}
 .card .flag{position:absolute;top:12px;left:12px;width:10px;height:10px;border-radius:50%;background:var(--state);box-shadow:0 0 0 2px var(--ink)}
 main:not(.mixed) .card .flag{display:none}
